@@ -258,6 +258,23 @@ class BudgetTests(unittest.TestCase):
         self.assertEqual(mon.baseline, 200.0)
 
 
+class SnapshotTests(unittest.TestCase):
+    def test_snapshot_reports_the_budget_state(self):
+        mon = Tier1Monitor(k=5, h=50, mu0=100)
+        snap = mon.snapshot()
+        self.assertEqual((snap["statistic"], snap["budget"], snap["exceeded"], snap["baseline"]), (0.0, 50.0, False, 100.0))
+        mon.observe(resp(9900.0))
+        snap = mon.snapshot()
+        self.assertTrue(snap["exceeded"])
+        self.assertAlmostEqual(snap["statistic"], 9795.0)
+        self.assertEqual(snap["observed"], 1)
+
+    def test_snapshot_uses_the_larger_side_for_a_downward_drift(self):
+        mon = Tier1Monitor(k=5, h=50, mu0=100)
+        mon.observe(resp(1.0))
+        self.assertAlmostEqual(mon.snapshot()["statistic"], 94.0)
+
+
 class OverheadTests(unittest.TestCase):
     def test_observe_records_its_own_cost(self):
         mon = Tier1Monitor(mu0=100)

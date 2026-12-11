@@ -14,6 +14,18 @@ SYNTACTIC_CODE = (
 )
 
 
+OLD_FLAT = {"user_id": "int", "amount": "float"}
+NEW_NESTED = {"transaction": {"user_uuid": "uuid", "total_amount": "float"}}
+OLD_FORMAT_CODE = (
+    "def format_payload(data):\n"
+    "    return {'user_id': data.get('user_id'), 'amount': data.get('amount')}\n"
+)
+SEMANTIC_OLD_CODE = (
+    "def format_payload(data):\n"
+    "    return data  # sends total_amount as is\n"
+)
+
+
 def _semantic_code(factor: float) -> str:
     return (
         "def transform_payload(data):\n"
@@ -38,10 +50,16 @@ def install(agent):
     def respond(prompt_value):
         text = prompt_value.to_string() if hasattr(prompt_value, "to_string") else str(prompt_value)
         semantic = "OBSERVATION:" in text
-        code = _semantic_code(_factor(text)) if semantic else SYNTACTIC_CODE
+        if semantic:
+            factor = _factor(text)
+            return agent.AgentPatchResponse(
+                reasoning=f"stub: amount_charged is {factor:g}x the amount sent; divide by {factor:g}.",
+                old_schema=json.dumps(NEW_NESTED, indent=2), new_schema=json.dumps(NEW_NESTED, indent=2),
+                old_code=SEMANTIC_OLD_CODE, new_code=_semantic_code(factor))
         return agent.AgentPatchResponse(
-            reasoning="stub: canned patch", old_schema=json.dumps({}), new_schema=json.dumps({}),
-            old_code="def format_payload(data):\n    return data\n", new_code=code)
+            reasoning="stub: canned patch for the flat to nested schema change",
+            old_schema=json.dumps(OLD_FLAT, indent=2), new_schema=json.dumps(NEW_NESTED, indent=2),
+            old_code=OLD_FORMAT_CODE, new_code=SYNTACTIC_CODE)
 
     original_init = agent.AegisLangGraph.__init__
 

@@ -68,6 +68,103 @@
       );
     }
 
+    // ── Governance components ──
+    const DRIFT_STYLE = {
+      syntactic: "border-sky-700 bg-sky-950/40 text-sky-300",
+      semantic: "border-fuchsia-700 bg-fuchsia-950/40 text-fuchsia-300",
+    };
+    const ROUTE_STYLE = {
+      auto_merge: "border-emerald-700 bg-emerald-950/40 text-emerald-300",
+      confirm: "border-amber-700 bg-amber-950/40 text-amber-300",
+    };
+
+    function DriftBadge({ type }) {
+      if (!type) return null;
+      return (
+        <span data-testid="drift-badge" className={`px-2 py-0.5 rounded-full border text-[10px] font-semibold uppercase tracking-wider ${DRIFT_STYLE[type] || "border-zinc-700 text-zinc-400"}`}>
+          {type} drift
+        </span>
+      );
+    }
+
+    function RouteBadge({ route }) {
+      if (!route) return null;
+      return (
+        <span data-testid="route-badge" className={`px-2 py-0.5 rounded-full border text-[10px] font-semibold uppercase tracking-wider ${ROUTE_STYLE[route] || "border-zinc-700 text-zinc-400"}`}>
+          {route === "auto_merge" ? "auto merge" : route}
+        </span>
+      );
+    }
+
+    function Section({ title, children, right }) {
+      return (
+        <div className="border-b border-zinc-900">
+          <div className="px-4 py-2.5 bg-black flex items-center justify-between">
+            <h2 className="text-[11px] font-semibold text-zinc-400 uppercase tracking-wider">{title}</h2>
+            {right}
+          </div>
+          <div className="px-4 pb-4 text-xs">{children}</div>
+        </div>
+      );
+    }
+
+    function GateCard({ gate }) {
+      if (!gate) return <p className="text-zinc-600 italic">No gate decision yet.</p>;
+      return (
+        <div data-testid="gate-card" className="space-y-2 log-enter">
+          <div className="flex items-center gap-2"><DriftBadge type={gate.drift_type} /><RouteBadge route={gate.route} /></div>
+          <p className="text-zinc-300 leading-relaxed">{gate.reason}</p>
+          {gate.route === "confirm" && <p className="text-amber-400/80">Held for human approval. The payment was not replayed.</p>}
+        </div>
+      );
+    }
+
+    function BudgetMeter({ budget, onConfirm, busy }) {
+      if (!budget) return <p className="text-zinc-600 italic">Waiting for the monitor...</p>;
+      const pct = Math.min(100, (budget.statistic / budget.budget) * 100);
+      const color = budget.exceeded ? "bg-red-500" : pct >= 60 ? "bg-amber-500" : "bg-emerald-500";
+      return (
+        <div data-testid="budget-meter" className="space-y-2">
+          <div className="flex justify-between font-mono text-zinc-300">
+            <span>{budget.statistic.toFixed(1)} / {budget.budget.toFixed(0)}</span>
+            <span className={budget.exceeded ? "text-red-400" : "text-zinc-500"}>{budget.exceeded ? "BUDGET EXCEEDED" : `${pct.toFixed(0)}%`}</span>
+          </div>
+          <div className="h-2 rounded bg-zinc-900 overflow-hidden"><div className={`h-full ${color} transition-all`} style={{ width: `${pct}%` }}></div></div>
+          <div className="flex justify-between items-center text-zinc-500">
+            <span>baseline {budget.baseline == null ? "-" : budget.baseline.toFixed(1)} · {budget.observed} responses</span>
+            <button onClick={onConfirm} disabled={busy || (!budget.exceeded && budget.statistic === 0)}
+              className="border border-zinc-700 hover:border-zinc-500 disabled:opacity-40 disabled:cursor-not-allowed text-zinc-300 px-2 py-1 rounded">
+              Confirm baseline
+            </button>
+          </div>
+          {budget.exceeded && <p className="text-red-400/80">Every new candidate is forced to human review until the baseline is confirmed.</p>}
+        </div>
+      );
+    }
+
+    function formatCountdown(seconds) {
+      const s = Math.max(0, Math.floor(seconds));
+      return `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
+    }
+
+    function RollbackRow({ item, fetchedAt, tick, onRollback, busy, message }) {
+      const left = item.seconds_left - (Date.now() - fetchedAt) / 1000;
+      const open = left > 0;
+      return (
+        <div data-testid="rollback-row" className="flex items-center justify-between gap-2 p-2 rounded border border-zinc-800 bg-zinc-900/30">
+          <div>
+            <div className="text-zinc-300 font-semibold">PR #{item.pr_number} <span className="text-emerald-400 font-normal">auto-merged</span></div>
+            <div data-testid="countdown" className={`font-mono ${open ? "text-amber-400" : "text-zinc-600"}`}>{open ? `${formatCountdown(left)} left to roll back` : "rollback window closed"}</div>
+            {message && <div className="text-zinc-500 mt-1">{message}</div>}
+          </div>
+          <button onClick={() => onRollback(item.pr_number)} disabled={!open || busy}
+            className="bg-red-600/80 hover:bg-red-500 disabled:bg-zinc-800 disabled:text-zinc-600 disabled:cursor-not-allowed text-white px-3 py-1.5 rounded font-medium">
+            Roll back
+          </button>
+        </div>
+      );
+    }
+
     // ── Main App ──
     function App() {
       const [logs, setLogs] = useState([]);
@@ -93,6 +190,16 @@
       const [incidents, setIncidents] = useState([]);
       const [showHistory, setShowHistory] = useState(false);
 
+      // Governance state
+      const [driftType, setDriftType] = useState(null);
+      const [gate, setGate] = useState(null);
+      const [govState, setGovState] = useState(null);
+      const [govFetchedAt, setGovFetchedAt] = useState(Date.now());
+      const [, setTick] = useState(0);
+      const [busyConfirm, setBusyConfirm] = useState(false);
+      const [rollbackBusy, setRollbackBusy] = useState(false);
+      const [rollbackMsg, setRollbackMsg] = useState({});
+
       const terminalRef = useRef(null);
 
       useEffect(() => {
@@ -103,6 +210,39 @@
         if (window.Prism) Prism.highlightAll();
       }, [oldCode, newCode, oldSchema, newSchema, diffTab]);
 
+      // --- Governance state: initial load, polling, 1s tick for the countdown ---
+      const fetchGovState = async () => {
+        try {
+          const res = await fetch('/api/state');
+          setGovState(await res.json());
+          setGovFetchedAt(Date.now());
+        } catch (e) { console.error(e); }
+      };
+      useEffect(() => {
+        fetchGovState();
+        const poll = setInterval(fetchGovState, 5000);
+        const tick = setInterval(() => setTick(t => t + 1), 1000);
+        return () => { clearInterval(poll); clearInterval(tick); };
+      }, []);
+
+      const handleConfirmBaseline = async () => {
+        setBusyConfirm(true);
+        try { await fetch('/api/confirm-baseline', { method: 'POST' }); await fetchGovState(); }
+        finally { setBusyConfirm(false); }
+      };
+
+      const handleRollback = async (prNumber) => {
+        setRollbackBusy(true);
+        try {
+          const res = await fetch(`/api/rollback/${prNumber}`, { method: 'POST' });
+          const data = await res.json();
+          setRollbackMsg(m => ({ ...m, [prNumber]: res.ok ? 'Revert PR opened.' : (data.message || 'Rollback failed.') }));
+          await fetchGovState();
+        } catch (e) {
+          setRollbackMsg(m => ({ ...m, [prNumber]: 'Server error.' }));
+        } finally { setRollbackBusy(false); }
+      };
+
       // --- Broadcast Channel Listener ---
       useEffect(() => {
         const channel = new BroadcastChannel('autoheal_stream');
@@ -111,6 +251,7 @@
             setLogs([]); setOldSchema(""); setNewSchema("");
             setOldCode(""); setNewCode(""); setSourceFile("");
             setHealedPayload(null); setMergeStatus(null);
+            setDriftType(null); setGate(null);
             setIsProcessing(true); setStatus("idle");
           } else if (event.data.type === 'stream_data') {
             const data = event.data.data;
@@ -118,8 +259,11 @@
               setIsProcessing(false);
               setStatus("success");
               fetchIncidents();
+              fetchGovState();
               return;
             }
+            if (data.drift_type) setDriftType(data.drift_type);
+            if (data.step === 'gate') setGate({ route: data.route, reason: data.reason, drift_type: data.drift_type });
             setLogs(prev => [...prev, data]);
             if (data.step === 'error') setStatus("error");
             if (data.step === 'aegis_init') setStatus("healing");
@@ -187,6 +331,8 @@
                 className="text-xs text-zinc-400 hover:text-white border border-zinc-800 hover:border-zinc-600 px-3 py-1.5 rounded transition-colors bg-zinc-900/50">
                 {showHistory ? 'Hide' : 'Show'} Incident Log
               </button>
+              <DriftBadge type={driftType} />
+              <RouteBadge route={gate && gate.route} />
               <div className={`px-4 py-1.5 rounded-full border text-xs font-medium transition-colors ${getStatusColor()}`}>
                 {status === "idle" && "System Standby"}
                 {status === "error" && "Schema Drift Detected"}
@@ -215,7 +361,7 @@
                 <div ref={terminalRef} className="flex-1 p-4 overflow-y-auto font-mono text-xs leading-relaxed space-y-2 bg-[#050505]">
                   {logs.length === 0 && <p className="text-zinc-600 italic">Waiting for telemetry...</p>}
                   {logs.map((log, i) => (
-                    <div key={i} className={`log-enter ${log.step.includes('error') ? 'text-red-400/90' : log.step.includes('success') ? 'text-emerald-400/90' : log.step.includes('tool') ? 'text-zinc-400' : 'text-zinc-300'}`}>
+                    <div key={i} className={`log-enter ${log.step === 'gate' ? 'text-amber-300' : log.step === 'pending_approval' ? 'text-amber-400/90' : log.step.includes('error') ? 'text-red-400/90' : log.step.includes('success') ? 'text-emerald-400/90' : log.step.includes('tool') ? 'text-zinc-400' : 'text-zinc-300'}`}>
                       <span className="text-zinc-600 mr-2">[{new Date().toLocaleTimeString()}]</span>
                       {log.msg}
                     </div>
@@ -278,6 +424,37 @@
               )}
             </div>
 
+            {/* Governance panel: gate decision, budget, approvals, rollback */}
+            <aside className="w-[340px] border-l border-zinc-900 bg-zinc-950 flex flex-col overflow-y-auto">
+              <Section title="Gate decision"><GateCard gate={gate} /></Section>
+              <Section title="Cumulative drift budget">
+                <BudgetMeter budget={govState && govState.budget} onConfirm={handleConfirmBaseline} busy={busyConfirm} />
+              </Section>
+              <Section title="Pending approval" right={<span className="text-[10px] text-zinc-500">{govState ? govState.pending.length : 0}</span>}>
+                <div data-testid="pending-queue" className="space-y-2">
+                  {(!govState || govState.pending.length === 0) && <p className="text-zinc-600 italic">Nothing waiting for review.</p>}
+                  {govState && govState.pending.map(inc => (
+                    <div key={inc.id} className="p-2 rounded border border-amber-900/40 bg-amber-950/10">
+                      <div className="flex items-center justify-between mb-1">
+                        <span className="font-semibold text-zinc-300">Incident #{inc.id}</span>
+                        <DriftBadge type={inc.drift_type} />
+                      </div>
+                      <p className="text-zinc-500">{inc.route_reason}</p>
+                    </div>
+                  ))}
+                </div>
+              </Section>
+              <Section title="Rollback window">
+                <div className="space-y-2">
+                  {(!govState || govState.rollback.length === 0) && <p className="text-zinc-600 italic">No auto-merged changes to roll back.</p>}
+                  {govState && govState.rollback.map(item => (
+                    <RollbackRow key={item.pr_number} item={item} fetchedAt={govFetchedAt}
+                      onRollback={handleRollback} busy={rollbackBusy} message={rollbackMsg[item.pr_number]} />
+                  ))}
+                </div>
+              </Section>
+            </aside>
+
             {/* Incident History Sidebar */}
             {showHistory && (
               <div className="w-[300px] border-l border-zinc-900 bg-zinc-950 flex flex-col overflow-hidden log-enter">
@@ -294,6 +471,7 @@
                           {inc.status}
                         </span>
                       </div>
+                      <div className="flex gap-1 mb-1"><DriftBadge type={inc.drift_type} /><RouteBadge route={inc.route} /></div>
                       <p className="text-zinc-500 truncate">{inc.error_message}</p>
                       <p className="text-zinc-600 mt-1">{inc.created_at}</p>
                     </div>

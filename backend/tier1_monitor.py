@@ -163,6 +163,17 @@ class Tier1Monitor:
             self.observe_total_s += elapsed
             self.observe_count += 1
 
+    def snapshot(self) -> dict:
+        """ Current budget state, for the dashboard's budget meter. """
+        return {
+            "statistic": max(self.b_pos, -self.b_neg),
+            "budget": self.budget,
+            "exceeded": self.budget_exceeded,
+            "baseline": self.baseline,
+            "observed": self.observe_count,
+            "overhead_ms": self.overhead_ms(),
+        }
+
     def overhead_ms(self) -> float:
         """ Mean time spent in observe() per response, in milliseconds (the per-request monitoring cost). """
         return 1000.0 * self.observe_total_s / self.observe_count if self.observe_count else 0.0
