@@ -10,11 +10,11 @@ from fastapi import FastAPI
 from fastapi.responses import StreamingResponse, HTMLResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from github import Github, GithubException
 from dotenv import load_dotenv
 
 from aegis_agent import build_aegis_graph
 import aegis_db
+import gitops
 
 load_dotenv()
 
@@ -120,71 +120,39 @@ class PRRequest(BaseModel):
 
 @app.post("/api/approve-pr")
 async def approve_and_create_pr(request: PRRequest):
-    """ Push AI changes to a new branch and open a PR. """
-    github_token = os.getenv("GITHUB_TOKEN")
-    repo_name = os.getenv("GITHUB_REPO_NAME", "yourusername/autoheal-test-repo")
-
-    if not github_token:
-        return JSONResponse({"error": "GitHub token not configured in .env"}, status_code=500)
-
+    """ Push the patch to a new branch and open a PR (a human clicked approve). """
     # find latest incident
     incidents = aegis_db.get_all_incidents(limit=1)
-    incident_id = incidents[0]["id"] if incidents else None
+    incident = incidents[0] if incidents else {}
 
     try:
-        g = Github(github_token)
-        repo = g.get_repo(repo_name)
-
-        main_branch = repo.get_branch("main")
-
-        branch_name = f"autoheal-fix-{os.urandom(4).hex()}"
-        repo.create_git_ref(ref=f"refs/heads/{branch_name}", sha=main_branch.commit.sha)
-
-
-        file_path = request.source_file
-
-        try:
-            file_contents = repo.get_contents(file_path, ref=main_branch.commit.sha)
-            updated_content = f"{file_contents.decoded_content.decode('utf-8')}\n\n# --- AUTOHEAL.AI AUTO-PATCH ---\n{request.code}\n"
-            repo.update_file(
-                path=file_contents.path,
-                message="fix(autoheal): auto-remediate schema drift",
-                content=updated_content,
-                sha=file_contents.sha,
-                branch=branch_name
-            )
-        except Exception:
-            repo.create_file(
-                path=file_path,
-                message="fix(autoheal): auto-remediate schema drift",
-                content=f"# --- AUTOHEAL.AI AUTO-PATCH ---\n{request.code}\n",
-                branch=branch_name
-            )
-
-        pr = repo.create_pull(
-            title="[AutoHeal.ai] Automated Schema Drift Patch",
-            body=(
-                "AutoHeal.ai detected a 400 error caused by schema drift, "
-                "generated a transformation patch, verified it via dry-run shadow execution, "
-                "and opened this PR for review.\n\n"
-                f"**Target file:** `{file_path}`\n\n"
-                "**Review the mapping logic carefully before merging.**"
-            ),
-            head=branch_name,
-            base="main"
+        result = gitops.GitOps().open_fix_pr(
+            request.source_file,
+            request.code,
+            incident_id=incident.get("id"),
+            route=incident.get("route") or "confirm",
+            reason=incident.get("route_reason") or "",
+            drift_type=incident.get("drift_type") or "syntactic",
+            approved=True,
         )
-
-        # log PR creation
-        if incident_id:
-            aegis_db.log_pr(incident_id, branch_name, file_path, pr.html_url, "opened")
-
-        return {"status": "success", "pr_url": pr.html_url}
-
-    except GithubException as e:
+    except gitops.GitOpsError as e:
         print(f"GitHub Error: {e}")
-        if incident_id:
-            aegis_db.log_pr(incident_id, branch_name if 'branch_name' in dir() else "unknown", request.source_file, status="failed")
         return JSONResponse({"status": "error", "message": str(e)}, status_code=500)
+
+    return {"status": "success", "pr_url": result.pr_url, "pr_status": result.status}
+
+
+@app.post("/api/rollback/{pr_number}")
+async def rollback_pr(pr_number: int):
+    """ Open a revert PR for an auto-merged PR, only inside the rollback window. """
+    try:
+        result = gitops.GitOps().rollback(pr_number)
+    except gitops.RollbackRefused as e:
+        return JSONResponse({"status": "refused", "message": str(e)}, status_code=409)
+    except gitops.GitOpsError as e:
+        print(f"GitHub Error: {e}")
+        return JSONResponse({"status": "error", "message": str(e)}, status_code=500)
+    return {"status": "success", "pr_url": result.pr_url, "pr_status": result.status}
 
 
 
