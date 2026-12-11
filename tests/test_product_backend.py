@@ -112,6 +112,40 @@ class CallVendorTests(unittest.TestCase):
         self.assertEqual(self.agent.calls, [])
 
 
+class DescribeCandidateTests(unittest.TestCase):
+    def test_single_field_text_is_unchanged(self):
+        mon = Tier1Monitor(k=5, h=50, mu0=100)
+        text = product_backend.describe_candidate(mon.observe({"amount_charged": 9900.0}))
+        self.assertEqual(
+            text, "Semantic drift suspected (HTTP 200, schema unchanged). Detector: cusum, statistic 9795.0. "
+                  "Observed value 9900.0 against reference 100.0.")
+
+    def test_several_drifting_fields_are_all_listed(self):
+        mon = Tier1Monitor(fields=["amount", "fee"], k=1, h=6, mu0={"amount": 100, "fee": 5})
+        text = product_backend.describe_candidate(mon.observe({"amount": 400.0, "fee": 50.0}))
+        self.assertIn("several fields", text)
+        self.assertIn("amount observed 400.0 against reference 100.0", text)
+        self.assertIn("fee observed 50.0 against reference 5.0", text)
+
+    def test_combined_structure_and_value_drift_is_described_once(self):
+        mon = Tier1Monitor(fields=["amount"], k=1, h=6, mu0={"amount": 100})
+        mon.observe({"user_id": 1, "amount": 100.0})
+        text = product_backend.describe_candidate(mon.observe({"user_uuid": "x", "amount": 400.0}))
+        self.assertIn("same HTTP 200 response", text)
+        self.assertIn("Added fields: ['user_uuid']", text)
+        self.assertIn("Removed fields: ['user_id']", text)
+        self.assertIn("amount observed 400.0", text)
+
+    def test_call_vendor_sends_a_combined_incident_to_the_agent_as_semantic(self):
+        agent, mon = FakeAgent(), Tier1Monitor(fields=["amount_charged"], k=5, h=50, mu0=100)
+        responses = [ok(100.0, user_id=1), ok(9900.0, user_uuid="x")]
+        with mock.patch.object(product_backend.httpx, "post", side_effect=responses):
+            for _ in responses:
+                product_backend.call_vendor(LEGACY, target_url=URL, monitor=mon, agent=agent)
+        self.assertEqual([c["drift_type"] for c in agent.calls], ["semantic"])
+        self.assertIn("same HTTP 200 response", agent.calls[0]["error"])
+
+
 class MonitorSingletonTests(unittest.TestCase):
     def test_get_monitor_is_built_once_from_env(self):
         product_backend._monitor = None

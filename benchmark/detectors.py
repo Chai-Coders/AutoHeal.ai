@@ -34,6 +34,8 @@ class Flag:
     cls: str                 # "syntactic" | "semantic"
     source: str = ""
     budget_exceeded: bool = False
+    fields: tuple = ()       # numeric fields reported as drifting (multi-field monitor)
+    components: tuple = ()   # ("syntactic", "semantic") for a combined incident
 
 
 def _fields(event: dict) -> frozenset:

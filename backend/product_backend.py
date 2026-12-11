@@ -29,18 +29,32 @@ def _get_agent(agent):
 
 def describe_candidate(candidate: Candidate) -> str:
     """ Human-readable description of a Tier-1 candidate, passed to the agent as the error text. """
+    detail = candidate.detail
     if candidate.drift_type == "syntactic":
         return (
             "Response structure changed (HTTP 200). "
-            f"Added fields: {candidate.detail.get('added', [])}. "
-            f"Removed fields: {candidate.detail.get('removed', [])}."
+            f"Added fields: {detail.get('added', [])}. "
+            f"Removed fields: {detail.get('removed', [])}."
         )
-    return (
-        "Semantic drift suspected (HTTP 200, schema unchanged). "
-        f"Detector: {candidate.source}, statistic {candidate.statistic:.1f}. "
-        f"Observed value {candidate.detail.get('value')} against reference "
-        f"{candidate.detail.get('reference', candidate.detail.get('baseline'))}."
-    )
+    fields = detail.get("fields") or []
+    combined = "syntactic" in detail.get("components", [])
+    if len(fields) <= 1 and not combined:
+        return (
+            "Semantic drift suspected (HTTP 200, schema unchanged). "
+            f"Detector: {candidate.source}, statistic {candidate.statistic:.1f}. "
+            f"Observed value {detail.get('value')} against reference "
+            f"{detail.get('reference', detail.get('baseline'))}."
+        )
+    text = ("Semantic drift and a structural change in the same HTTP 200 response. "
+            if combined else "Semantic drift suspected in several fields (HTTP 200, schema unchanged). ")
+    text += f"Detector: {candidate.source}. "
+    text += "Drifting fields: " + "; ".join(
+        f"{f['path']} observed {f['value']} against reference {f.get('reference', f.get('baseline'))}"
+        for f in fields
+    ) + ". "
+    if combined:
+        text += f"Added fields: {detail.get('added', [])}. Removed fields: {detail.get('removed', [])}."
+    return text.strip()
 
 
 def _heal(agent, payload, error_msg, target_url, drift_type, observation=None):
