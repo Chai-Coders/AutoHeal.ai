@@ -168,6 +168,9 @@ GITHUB_REPO_NAME="your-username/your-target-repo"
 | `TIER1_H` | `50` | CUSUM decision threshold |
 | `TIER1_MU0` | `100` | Reference level for the CUSUM and the fixed baseline for the cumulative budget |
 | `TIER1_BUDGET` | `TIER1_H` | Cumulative drift budget |
+| `TIER1_FIELDS` | - | Multi-field mode: comma-separated numeric field paths, or `auto` for every numeric field. One CUSUM and one budget per field. `TIER1_K`, `TIER1_H` and `TIER1_BUDGET` then apply to every field, so use it for fields of similar scale |
+| `TIER1_EXCLUDE` | - | Paths to skip in `auto` mode (for example timestamps) |
+| `TIER1_TRACK_TYPES` | off | Set to `1` to also flag a field whose JSON type changes |
 | `AUTOHEAL_DB_PATH` | `backend/aegis_audit.db` | Location of the SQLite audit log |
 | `AUTOHEAL_VENDOR_ADMIN` | off | Set to `1` to enable the mock vendor's `/admin/config` (test harness only) |
 | `AUTOHEAL_STREAM_PACE` | `1` | Multiplier on the demo delays in the dashboard stream (`0` removes them) |
@@ -283,6 +286,7 @@ Semantic drift (vendor silently re-scales an amount 100x), held for approval wit
 |---------|-------------|
 | **Tier-1 monitor** | O(1) per response, no model call: field-set fingerprint plus two-sided CUSUM (`backend/tier1_monitor.py`) |
 | **Cumulative drift budget** | Non-resetting guard against slow incremental drift; only a human `Confirm baseline` clears it |
+| **Multi-field payloads** | Opt-in: one CUSUM and one budget per numeric field, mixed-type payloads, optional type-change detection. Structure and value drift in the same response become one incident, classed `semantic` (the stricter class) so it is never auto-merged. Per-field limits (`k`, `h`) must suit each field's scale; more fields means more false alarms, see `benchmark/results/multifield.md` |
 | **Risk-graded gate** | `auto_merge` vs `confirm`, fails closed, semantic is never `auto_merge` (`backend/risk_gate.py`) |
 | **Bounded rollback** | Auto-merged PRs record a deadline; a revert PR can be opened only inside the window |
 | **Structured LLM Output** | Pydantic-enforced response: `reasoning`, `old_schema`, `new_schema`, `old_code`, `new_code` |
@@ -325,6 +329,7 @@ A seeded generator produces 3,000 events with 12 syntactic and 12 semantic drift
 | `table3.md` / `.csv` | Per-class precision, recall and F1 for each configuration |
 | `table4.md` / `.csv` | Mean detection delay, projected cost (op-units), agent invocations, mean F1, adversarial detection step, auto-merge eligibility |
 | `sensitivity.md` / `.csv` | B2 window size, a free parameter of that baseline |
+| `multifield.md` / `.csv` | Payloads with several numeric fields: the default single-field monitor against the multi-field monitor (drift in one field, in two fields, and with a structural rename in the same event) |
 | `multiseed.md` / `.csv` | Mean, sd, min and max of the full system over seeds 1..N (`--seeds N`, default 20) |
 
 Results vary from seed to seed, especially semantic precision, so quote the `multiseed` table rather than a single run. The CUSUM parameters are tuned on separate seeds (`1000..1009`), never on the reporting seed.

@@ -20,6 +20,8 @@ def current_policy() -> dict:
     return {
         "tier1": {
             "field": monitor.field_path,
+            "fields": monitor.fields,
+            "track_types": monitor.track_types,
             "k": monitor.k,
             "h": monitor.h,
             "mu0": monitor.mu0,

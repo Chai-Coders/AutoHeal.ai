@@ -4,7 +4,7 @@ import tempfile
 import time
 import unittest
 
-from benchmark import detectors, generator, metrics, run, tune
+from benchmark import detectors, generator, metrics, multifield, run, tune
 from benchmark.generator import TrueEvent
 
 SIGMA = generator.SIGMA
@@ -196,7 +196,7 @@ class RunTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             run.main(["--seed", "1", "--out", tmp, "--seeds", "2"])
             names = sorted(os.listdir(tmp))
-            for stem in ("table3", "table4", "sensitivity", "multiseed"):
+            for stem in ("table3", "table4", "sensitivity", "multifield", "multiseed"):
                 self.assertIn(f"{stem}.md", names)
                 self.assertIn(f"{stem}.csv", names)
             with open(os.path.join(tmp, "table4.csv"), newline="") as f:
@@ -206,6 +206,75 @@ class RunTests(unittest.TestCase):
         rows = run.multiseed(range(1, 4))
         self.assertEqual(rows[0][0], "Full system, 3 seeds")
         self.assertTrue(any(r[0] == "Semantic precision" for r in rows))
+
+
+class MultiFieldBenchmarkTests(unittest.TestCase):
+    def test_event_mix_and_spacing(self):
+        _, truth, _ = multifield.generate(3)
+        kinds = [t.kind for t in truth]
+        self.assertEqual({k: kinds.count(k) for k in set(kinds)},
+                         {"single": 6, "multi": 4, "mixed": 3, "mixed_large": 3})
+        steps = [t.step for t in truth]
+        self.assertTrue(all(b - a > 2 * metrics.TOLERANCE for a, b in zip(steps, steps[1:])))
+        self.assertTrue(all(len(t.fields) == (2 if t.kind == "multi" else 1) for t in truth))
+
+    def test_payload_has_mixed_types_and_a_persistent_rename(self):
+        events, truth, _ = multifield.generate(3)
+        e = events[0]
+        self.assertEqual((e["status"], e["paid"], e["note"]), ("ok", True, None))
+        self.assertTrue(all(isinstance(e[f], float) for f in multifield.FIELDS))
+        self.assertIn("user_id", e)
+        renames = sum(t.kind in ("mixed", "mixed_large") for t in truth)
+        self.assertIn(f"user_id_v{renames}", events[-1])
+
+    def test_deterministic(self):
+        self.assertEqual(multifield.generate(5)[0], multifield.generate(5)[0])
+        self.assertNotEqual(multifield.generate(5)[0], multifield.generate(6)[0])
+
+    def test_a_drifting_field_moves_by_the_documented_amount(self):
+        _, truth, levels = multifield.generate(2)
+        for t in truth:
+            for field in t.fields:
+                _, sd = multifield.FIELDS[field]
+                jump = abs(levels[t.step - 1][field] - levels[t.step - 2][field]) / sd
+                lo, hi = (10.0, 14.0) if t.kind == "mixed_large" else (2.5, 4.0)
+                self.assertTrue(lo - 1e-9 <= jump <= hi + 1e-9, (t.kind, jump))
+
+    def test_multi_field_monitor_finds_drift_the_single_field_monitor_cannot_see(self):
+        for seed in range(1, 6):
+            r = multifield.compare(seed)
+            self.assertGreaterEqual(r["multi"]["recall_all"], 0.9, seed)
+            self.assertGreater(r["multi"]["recall_all"], r["single"]["recall_all"])
+            self.assertGreater(r["multi"]["recall_single"], r["single"]["recall_single"])
+
+    def test_the_price_is_more_false_flags(self):
+        r = multifield.compare(1)
+        self.assertGreater(r["multi"]["false_positives"], r["single"]["false_positives"])
+
+    def test_a_large_jump_with_a_rename_is_one_combined_incident(self):
+        for seed in range(1, 6):
+            r = multifield.compare(seed)
+            self.assertEqual(r["multi"]["mixed_large_as_one_incident"], 1.0, seed)
+            self.assertEqual(r["single"]["mixed_large_as_one_incident"], 0.0, seed)
+
+    def test_a_subtle_shift_with_a_rename_is_two_incidents_but_still_found(self):
+        r = multifield.compare(1)
+        self.assertEqual(r["multi"]["mixed_as_one_incident"], 0.0)
+        self.assertEqual(r["multi"]["recall_mixed"], 1.0)
+
+    def test_the_table_has_a_row_per_metric_and_an_optional_spread(self):
+        plain = multifield.table(1)
+        self.assertEqual(len(plain), 1 + len(multifield.ROWS))
+        self.assertEqual(plain[0], ["Metric", "Single-field", "Multi-field"])
+        spread = multifield.table(1, spread_seeds=range(1, 3))
+        self.assertEqual(len(spread[0]), 5)
+
+    def test_flags_report_the_drifting_fields(self):
+        events, truth, levels = multifield.generate(1)
+        flags = multifield.run(multifield.multi_field_monitor(), events, levels)
+        multi = next(t for t in truth if t.kind == "multi")
+        hit = next(f for f in flags if multi.step <= f.step <= multi.step + 5 and f.cls == "semantic")
+        self.assertTrue(hit.fields and set(hit.fields) <= set(multi.fields))
 
 
 class TuningTests(unittest.TestCase):

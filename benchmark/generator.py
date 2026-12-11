@@ -35,6 +35,8 @@ ADVERSARIAL_DELTA_SIGMA = 3.0  # per-request increment, just under a 4-sigma loc
 class TrueEvent:
     step: int          # 1-based index of the first affected event
     cls: str           # "syntactic" | "semantic"
+    fields: tuple = ()      # multi-field streams: the numeric fields that drift
+    kind: str = ""          # multi-field streams: "single" | "multi" | "mixed"
 
 
 @dataclass

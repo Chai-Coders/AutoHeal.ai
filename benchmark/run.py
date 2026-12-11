@@ -9,6 +9,7 @@ Outputs (markdown + CSV):
     table4  latency, cost and robustness summary
     sensitivity  B2 window size (the window is a free parameter of that baseline)
     multiseed    mean +/- sd over many seeds, so a single seed is not mistaken for the typical case
+    multifield   several numeric fields: single-field vs multi-field monitor
 """
 import argparse
 import csv
@@ -18,7 +19,7 @@ import statistics
 
 import risk_gate
 
-from . import detectors, generator, metrics
+from . import detectors, generator, metrics, multifield
 
 CONFIGS = ("B1", "B2", "Base", "Full")
 SHADOW_PASS_PROBABILITY = 0.8
@@ -173,6 +174,8 @@ def main(argv=None):
     tables = (("table3", "Per-class detection (seed %d)" % args.seed, result["table3"]),
               ("table4", "Latency, cost and robustness summary (seed %d)" % args.seed, result["table4"]),
               ("sensitivity", "B2 window sensitivity (seed %d)" % args.seed, sens))
+    spread = range(1, args.seeds + 1) if args.seeds > 0 else ()
+    tables += (("multifield", "Multi-field payloads (seed %d)" % args.seed, multifield.table(args.seed, spread)),)
     if args.seeds > 0:
         tables += (("multiseed", "Spread over seeds 1..%d" % args.seeds, multiseed(range(1, args.seeds + 1))),)
     for name, title, rows in tables:
