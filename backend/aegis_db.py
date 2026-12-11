@@ -11,15 +11,31 @@ from datetime import datetime, timezone
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
 
-DB_PATH = os.path.join(os.path.dirname(__file__), "aegis_audit.db")
+DEFAULT_DB_PATH = os.path.join(os.path.dirname(__file__), "aegis_audit.db")
+
+# Columns added to `incidents` after the first release. Existing database
+# files are upgraded in place by _migrate() (column name -> SQL type).
+INCIDENT_MIGRATION_COLUMNS = {
+    "drift_type":   "TEXT",   # 'syntactic' | 'semantic'
+    "route":        "TEXT",   # 'auto_merge' | 'confirm'
+    "route_reason": "TEXT",   # human-readable reason for the route
+    "t_total_s":    "REAL",   # end-to-end remediation time (seconds)
+    "t_llm_s":      "REAL",   # time spent inside LLM calls (seconds)
+}
+
+
+def get_db_path() -> str:
+    """ Database location. AUTOHEAL_DB_PATH overrides the default (used by tests). """
+    return os.environ.get("AUTOHEAL_DB_PATH") or DEFAULT_DB_PATH
 
 
 def get_connection():
     """ Initialize database connection. """
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(get_db_path())
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     _create_tables(conn)
+    _migrate(conn)
     return conn
 
 
@@ -61,16 +77,39 @@ def _create_tables(conn: sqlite3.Connection):
             pr_url          TEXT,
             status          TEXT    NOT NULL DEFAULT 'pending'
         );
+
+        CREATE TABLE IF NOT EXISTS policy_log (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at      TEXT    NOT NULL DEFAULT (datetime('now')),
+            incident_id     INTEGER REFERENCES incidents(id),
+            policy          TEXT    NOT NULL
+        );
     """)
     conn.commit()
 
 
-def create_incident(target_url: str, original_payload: dict, error_message: str, source_file: str = None) -> int:
+def _migrate(conn: sqlite3.Connection):
+    """ Add any missing incident columns to a database created by an older version. """
+    existing = {row["name"] for row in conn.execute("PRAGMA table_info(incidents)")}
+    for column, sql_type in INCIDENT_MIGRATION_COLUMNS.items():
+        if column not in existing:
+            conn.execute(f"ALTER TABLE incidents ADD COLUMN {column} {sql_type}")
+    conn.commit()
+
+
+def create_incident(
+    target_url: str,
+    original_payload: dict,
+    error_message: str,
+    source_file: str = None,
+    drift_type: str = "syntactic",
+) -> int:
     """ Create a new incident. """
     conn = get_connection()
     cur = conn.execute(
-        "INSERT INTO incidents (target_url, original_payload, error_message, source_file) VALUES (?, ?, ?, ?)",
-        (target_url, json.dumps(original_payload), error_message, source_file)
+        "INSERT INTO incidents (target_url, original_payload, error_message, source_file, drift_type) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (target_url, json.dumps(original_payload), error_message, source_file, drift_type)
     )
     conn.commit()
     incident_id = cur.lastrowid
@@ -83,6 +122,45 @@ def update_incident_status(incident_id: int, status: str):
     """ Update incident status. """
     conn = get_connection()
     conn.execute("UPDATE incidents SET status = ? WHERE id = ?", (status, incident_id))
+    conn.commit()
+    conn.close()
+
+
+def log_route(incident_id: int, route: str, route_reason: str, drift_type: str = None):
+    """ Record the risk-gate decision for an incident (auto_merge or confirm) and why. """
+    conn = get_connection()
+    if drift_type is None:
+        conn.execute(
+            "UPDATE incidents SET route = ?, route_reason = ? WHERE id = ?",
+            (route, route_reason, incident_id)
+        )
+    else:
+        conn.execute(
+            "UPDATE incidents SET route = ?, route_reason = ?, drift_type = ? WHERE id = ?",
+            (route, route_reason, drift_type, incident_id)
+        )
+    conn.commit()
+    conn.close()
+
+
+def log_latency(incident_id: int, t_total_s: float, t_llm_s: float):
+    """ Record end-to-end and LLM-only time for an incident (middleware time = total - llm). """
+    conn = get_connection()
+    conn.execute(
+        "UPDATE incidents SET t_total_s = ?, t_llm_s = ? WHERE id = ?",
+        (t_total_s, t_llm_s, incident_id)
+    )
+    conn.commit()
+    conn.close()
+
+
+def log_policy(policy: dict, incident_id: int = None):
+    """ Store a snapshot of the active policy so a routing decision can be audited later. """
+    conn = get_connection()
+    conn.execute(
+        "INSERT INTO policy_log (incident_id, policy) VALUES (?, ?)",
+        (incident_id, json.dumps(policy, sort_keys=True))
+    )
     conn.commit()
     conn.close()
 
