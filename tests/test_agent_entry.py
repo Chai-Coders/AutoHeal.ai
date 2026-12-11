@@ -8,21 +8,25 @@ from tests.agent_stubs import import_agent
 aegis_agent = import_agent()
 import aegis_db  # noqa: E402
 
+PAYLOAD = {"user_id": 1, "amount": 99.0}
+
 
 class FakeGraph:
-    def __init__(self, status="success", healed=None):
+    def __init__(self, status="success", fallback=False):
         self.final = {
             "verification_status": status,
-            "healed_payload": healed or {"healed": True},
+            "healed_payload": {"healed": True},
             "current_error": "dry run rejected",
+            "llm_is_fallback": fallback,
         }
+        self.state = None
 
     def invoke(self, state):
         self.state = state
         return self.final
 
 
-class HealAndRetryTests(unittest.TestCase):
+class AgentTestCase(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         patcher = mock.patch.dict(os.environ, {"AUTOHEAL_DB_PATH": os.path.join(self._tmp.name, "a.db")})
@@ -30,39 +34,159 @@ class HealAndRetryTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
         self.addCleanup(self._tmp.cleanup)
 
-    def run_agent(self, drift_type, graph):
+    def run_agent(self, drift_type, graph, observation=None):
         with mock.patch.object(aegis_agent, "build_aegis_graph", return_value=graph), \
              mock.patch.object(aegis_agent.httpx, "post") as post:
             post.return_value.json.return_value = {"status": "success"}
             result = aegis_agent.heal_and_retry(
-                {"user_id": 1, "amount": 99.0}, "err", "http://v/pay", drift_type=drift_type)
+                PAYLOAD, "err", "http://v/pay", drift_type=drift_type, observation=observation)
             return result, post
 
-    def test_syntactic_success_is_replayed(self):
-        result, post = self.run_agent("syntactic", FakeGraph())
+    def incident(self):
+        return aegis_db.get_all_incidents()[0]
+
+
+class GateRoutingTests(AgentTestCase):
+    def test_syntactic_live_verified_in_budget_auto_merges_and_replays(self):
+        result, post = self.run_agent("syntactic", FakeGraph(), observation={"budget_exceeded": False})
         post.assert_called_once()
         self.assertEqual(result, {"status": "success"})
+        self.assertEqual(self.incident()["route"], "auto_merge")
+        self.assertEqual(self.incident()["drift_type"], "syntactic")
 
-    def test_semantic_success_is_never_replayed_live(self):
-        result, post = self.run_agent("semantic", FakeGraph())
+    def test_syntactic_without_observation_defaults_to_within_budget(self):
+        _, post = self.run_agent("syntactic", FakeGraph())
+        post.assert_called_once()
+
+    def test_semantic_is_confirm_and_never_replayed_live(self):
+        result, post = self.run_agent("semantic", FakeGraph(), observation={"budget_exceeded": False})
         post.assert_not_called()
         self.assertEqual(result["status"], "pending_human_approval")
+        self.assertEqual(result["route"], "confirm")
         self.assertEqual(result["drift_type"], "semantic")
         self.assertEqual(result["healed_payload"], {"healed": True})
+        row = self.incident()
+        self.assertEqual((row["route"], row["drift_type"]), ("confirm", "semantic"))
+        self.assertIn("semantic", row["route_reason"])
 
-    def test_unknown_drift_type_is_never_replayed_live(self):
-        _, post = self.run_agent("whatever", FakeGraph())
+    def test_fallback_patch_is_confirm_and_not_replayed(self):
+        result, post = self.run_agent("syntactic", FakeGraph(fallback=True))
         post.assert_not_called()
+        self.assertEqual(result["status"], "pending_human_approval")
+        self.assertIn("live model", result["reason"])
 
-    def test_drift_type_is_recorded_on_the_incident(self):
-        self.run_agent("semantic", FakeGraph())
-        self.assertEqual(aegis_db.get_all_incidents()[0]["drift_type"], "semantic")
+    def test_budget_exceeded_is_confirm_and_not_replayed(self):
+        result, post = self.run_agent("syntactic", FakeGraph(), observation={"budget_exceeded": True})
+        post.assert_not_called()
+        self.assertIn("budget", result["reason"])
 
-    def test_failed_verification_marks_incident_failed(self):
+    def test_unknown_drift_type_is_never_replayed(self):
+        result, post = self.run_agent("whatever", FakeGraph())
+        post.assert_not_called()
+        self.assertEqual(result["route"], "confirm")
+
+    def test_failed_verification_raises_and_marks_incident_failed(self):
         with self.assertRaises(Exception) as ctx:
             self.run_agent("syntactic", FakeGraph(status="failed"))
         self.assertIn("dry run rejected", str(ctx.exception))
-        self.assertEqual(aegis_db.get_all_incidents()[0]["status"], "failed")
+        self.assertEqual(self.incident()["status"], "failed")
+        self.assertIsNone(self.incident()["route"])
+
+    def test_initial_state_carries_the_tag_and_observation(self):
+        graph = FakeGraph()
+        obs = {"response": {"amount_charged": 9900.0}, "budget_exceeded": False}
+        self.run_agent("semantic", graph, observation=obs)
+        self.assertEqual(graph.state["drift_type"], "semantic")
+        self.assertEqual(graph.state["observation"], obs)
+        self.assertFalse(graph.state["llm_is_fallback"])
+        self.assertEqual(graph.state["t_llm"], 0.0)
+
+
+class FakePrompt:
+    def __or__(self, llm):
+        return llm
+
+
+class FakeChatPromptTemplate:
+    messages = None
+
+    @classmethod
+    def from_messages(cls, messages):
+        cls.messages = messages
+        return FakePrompt()
+
+
+class FakeLLM:
+    def __init__(self, error=None):
+        self.error = error
+        self.inputs = []
+
+    def invoke(self, inputs):
+        self.inputs.append(inputs)
+        if self.error:
+            raise self.error
+        return aegis_agent.AgentPatchResponse(
+            reasoning="amount is 100x", old_schema="{}", new_schema="{}",
+            old_code="def format_payload(data):\n    return data",
+            new_code="def transform_payload(data):\n    return data",
+        )
+
+
+class DiagnoseNodeTests(AgentTestCase):
+    def node(self, llm):
+        node = aegis_agent.AegisLangGraph()
+        node.structured_llm = llm
+        return node
+
+    def state(self, **extra):
+        base = {
+            "original_payload": PAYLOAD, "current_error": "err", "target_url": "u", "retry_count": 0,
+            "vendor_docs": None, "incident_id": None, "t_llm": 0.0, "llm_is_fallback": False,
+        }
+        base.update(extra)
+        return base
+
+    def diagnose(self, llm, **extra):
+        with mock.patch.object(aegis_agent, "ChatPromptTemplate", FakeChatPromptTemplate):
+            return self.node(llm).node_diagnose_and_generate(self.state(**extra))
+
+    def test_semantic_state_uses_the_semantic_prompt(self):
+        llm = FakeLLM()
+        self.diagnose(llm, drift_type="semantic", observation={"response": {"amount_charged": 9900.0}})
+        system = dict(FakeChatPromptTemplate.messages)["system"]
+        self.assertIn("scale", system)
+        self.assertEqual(system, aegis_agent.SEMANTIC_SYSTEM_PROMPT)
+        self.assertIn("9900.0", llm.inputs[0]["observation"])
+
+    def test_syntactic_and_untagged_states_use_the_original_prompt(self):
+        for extra in ({"drift_type": "syntactic"}, {}):
+            self.diagnose(FakeLLM(), **extra)
+            self.assertEqual(
+                dict(FakeChatPromptTemplate.messages)["system"], aegis_agent.SYNTACTIC_SYSTEM_PROMPT)
+
+    def test_live_call_is_not_flagged_and_time_is_accumulated(self):
+        out = self.diagnose(FakeLLM(), drift_type="syntactic", t_llm=1.0)
+        self.assertFalse(out["llm_is_fallback"])
+        self.assertGreaterEqual(out["t_llm"], 1.0)
+
+    def test_demo_fallback_is_flagged(self):
+        out = self.diagnose(FakeLLM(error=Exception("401 UNAUTHENTICATED")), drift_type="syntactic")
+        self.assertTrue(out["llm_is_fallback"])
+
+    def test_fallback_flag_is_sticky(self):
+        out = self.diagnose(FakeLLM(), drift_type="syntactic", llm_is_fallback=True)
+        self.assertTrue(out["llm_is_fallback"])
+
+
+class PromptTests(unittest.TestCase):
+    def test_semantic_prompt_asks_for_factor_and_unchanged_structure(self):
+        system = dict(aegis_agent.build_prompt_messages("semantic"))["system"]
+        self.assertIn("scale", system)
+        self.assertIn("Do not change the structure", system)
+
+    def test_prompts_have_no_template_braces_in_the_system_text(self):
+        for drift in ("syntactic", "semantic"):
+            self.assertNotIn("{", dict(aegis_agent.build_prompt_messages(drift))["system"])
 
 
 if __name__ == "__main__":
