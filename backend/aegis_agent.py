@@ -22,6 +22,7 @@ from dotenv import load_dotenv
 import aegis_db
 import policy
 import risk_gate
+import sandbox
 
 # Avoid unicode encode errors on Windows
 if hasattr(sys.stdout, 'reconfigure'):
@@ -272,25 +273,9 @@ class AegisLangGraph:
 
     def node_sandbox_execution(self, state: AgentState) -> AgentState:
         """ Execute generated code safely. """
-        print("[Node: Sandbox] Executing AI code in restricted scope...")
-        local_scope = {}
-        # provide a restricted environment
-        import uuid as _uuid
-        import json as _json
-        import math as _math
-        safe_globals = {
-            "__builtins__": {"__import__": __import__, "str": str, "int": int, "float": float,
-                             "dict": dict, "list": list, "tuple": tuple, "bool": bool,
-                             "len": len, "range": range, "print": print, "isinstance": isinstance,
-                             "round": round, "abs": abs, "min": min, "max": max, "sorted": sorted,
-                             "enumerate": enumerate, "zip": zip, "map": map, "filter": filter},
-            "uuid": _uuid,
-            "json": _json,
-            "math": _math,
-        }
+        print("[Node: Sandbox] Executing generated code in restricted scope...")
         try:
-            exec(state["generated_code"], safe_globals, local_scope)
-            healed = local_scope['transform_payload'](copy.deepcopy(state["original_payload"]))
+            healed = sandbox.run_transform(state["generated_code"], state["original_payload"])
             print(f"[Node: Sandbox] Payload transformed: {healed}")
 
             if state.get("incident_id"):

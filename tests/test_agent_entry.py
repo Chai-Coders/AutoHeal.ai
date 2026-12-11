@@ -178,6 +178,28 @@ class DiagnoseNodeTests(AgentTestCase):
         self.assertTrue(out["llm_is_fallback"])
 
 
+class SandboxNodeTests(AgentTestCase):
+    def run_node(self, code):
+        node = aegis_agent.AegisLangGraph()
+        state = {"generated_code": code, "original_payload": PAYLOAD, "incident_id": None, "retry_count": 0}
+        return node.node_sandbox_execution(state)
+
+    def test_normal_transform_passes_through_node_2(self):
+        out = self.run_node("def transform_payload(data):\n    import uuid\n"
+                            "    return {'transaction': {'user_uuid': str(uuid.uuid5(uuid.NAMESPACE_DNS, 'x')),"
+                            " 'total_amount': data['amount']}}\n")
+        self.assertIsNone(out["current_error"])
+        self.assertEqual(out["healed_payload"]["transaction"]["total_amount"], 99.0)
+
+    def test_malicious_code_becomes_a_retry_error_not_an_escape(self):
+        for code in ("import os\ndef transform_payload(data):\n    return data\n",
+                     "def transform_payload(data):\n    return {'x': ().__class__.__mro__}\n",
+                     "def transform_payload(data):\n    open('/etc/passwd')\n    return data\n"):
+            out = self.run_node(code)
+            self.assertIsNone(out["healed_payload"])
+            self.assertIn("Sandbox Code Execution Error", out["current_error"])
+
+
 class PromptTests(unittest.TestCase):
     def test_semantic_prompt_asks_for_factor_and_unchanged_structure(self):
         system = dict(aegis_agent.build_prompt_messages("semantic"))["system"]
