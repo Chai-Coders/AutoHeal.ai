@@ -231,6 +231,9 @@ With the PR merged and the new code deployed, the consumer application successfu
 | **SQLite Audit Log** | Every incident, agent step, and PR is logged to `aegis_audit.db` |
 | **Auto-Retry with Backoff** | Exponential backoff on Gemini 429 rate limits (up to 5 retries) |
 | **Split-Pane Diff Dashboard** | Side-by-side schema and code comparison with syntax highlighting |
+| **Restricted Code Execution** | Generated code is checked (AST) and run with an import allowlist (`uuid`, `json`, `math`, `re`, `decimal`, `datetime`, `hashlib`), restricted builtins and module proxies (`backend/sandbox.py`) |
+
+> **Security note:** the code sandbox is **not** an OS-level sandbox. Generated code runs inside the host Python process, so it cannot be forcibly stopped (an infinite loop or huge allocation will hang the process) and a flaw in the checks would give it full access. Treat generated code as untrusted and keep a human in the loop: semantic fixes and anything that fails the risk gate are never merged automatically.
 
 ---
 
