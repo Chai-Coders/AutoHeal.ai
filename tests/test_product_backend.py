@@ -66,6 +66,7 @@ class CallVendorTests(unittest.TestCase):
         self.assertEqual(call["payload"], LEGACY)
         self.assertIn("9900", call["error"])
         self.assertEqual(call["observation"]["candidate"].step, 3)
+        self.assertTrue(call["observation"]["budget_exceeded"])  # a 100x jump also exceeds the budget
         self.assertEqual(call["observation"]["response"]["amount_charged"], 9900.0)
         # the consumer still receives the vendor's own body
         self.assertEqual(results[2]["amount_charged"], 9900.0)
@@ -75,6 +76,7 @@ class CallVendorTests(unittest.TestCase):
         self.assertEqual(len(self.agent.calls), 1)
         self.assertEqual(self.agent.calls[0]["drift_type"], "syntactic")
         self.assertEqual(self.agent.calls[0]["error"], "nested transaction required")
+        self.assertEqual(self.agent.calls[0]["observation"], {"budget_exceeded": False})
         self.assertEqual(results[0], {"status": "healed"})
 
     def test_http_400_agent_failure_returns_failed(self):

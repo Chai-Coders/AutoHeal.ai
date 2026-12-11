@@ -71,7 +71,10 @@ def call_vendor(payload: dict, target_url: str = TARGET_URL, monitor: Tier1Monit
         print(f"Error Message: {error_details}")
         print("\n[Product Backend] Delegating payload and error to Aegis Remediation Agent...")
         try:
-            healed = _heal(agent, payload, error_details, target_url, "syntactic")
+            healed = _heal(
+                agent, payload, error_details, target_url, "syntactic",
+                observation={"budget_exceeded": monitor.budget_exceeded},
+            )
             print(f"[Product Backend] Order placed successfully after self-healing: {healed}")
             return healed
         except Exception as healing_err:
@@ -92,7 +95,11 @@ def call_vendor(payload: dict, target_url: str = TARGET_URL, monitor: Tier1Monit
             _heal(
                 agent, payload, describe_candidate(candidate), target_url,
                 candidate.drift_type,
-                observation={"response": body, "candidate": candidate},
+                observation={
+                    "response": body,
+                    "candidate": candidate,
+                    "budget_exceeded": candidate.budget_exceeded,
+                },
             )
         except Exception as healing_err:
             print(f"[Product Backend] Aegis Remediation failed: {healing_err}")

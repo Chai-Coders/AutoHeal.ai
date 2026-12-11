@@ -20,6 +20,7 @@ from langchain_core.tools import tool
 from dotenv import load_dotenv
 
 import aegis_db
+import risk_gate
 
 # Avoid unicode encode errors on Windows
 if hasattr(sys.stdout, 'reconfigure'):
@@ -103,6 +104,11 @@ class AgentState(TypedDict):
     source_file: Optional[str]
     vendor_docs: Optional[str]
     incident_id: Optional[int]
+    # Tier-1 additions: the drift class is carried from the first node to the last
+    drift_type: str                # "syntactic" | "semantic"
+    observation: Optional[dict]    # the 200 response that triggered a Tier-1 candidate, if any
+    llm_is_fallback: bool          # True if any patch came from the demo fallback, not a live model
+    t_llm: float                   # seconds spent inside LLM calls
 
 
 
@@ -113,6 +119,50 @@ class AgentPatchResponse(BaseModel):
     old_code: str = Field(description="A Python function named 'format_payload(data)' representing the deprecated integration code that produced the old payload.")
     new_code: str = Field(description="A Python function named 'transform_payload(data)' that converts the old payload to the new required schema. No markdown, just raw executable Python code.")
 
+
+
+SYNTACTIC_SYSTEM_PROMPT = (
+    "You are an autonomous API remediation agent (Project Aegis). "
+    "Analyze the failed payload and vendor error to produce a complete patch. "
+    "You must return: reasoning, old_schema (JSON of old structure), new_schema (JSON of new structure), "
+    "old_code (a Python function `format_payload(data)` that represents the deprecated code), "
+    "and new_code (a Python function `transform_payload(data)` that maps old to new). "
+    "For user_uuid: generate a deterministic UUID from user_id using uuid.uuid5. "
+    "For total_amount: map from amount. Nest everything under a 'transaction' key."
+)
+
+SEMANTIC_SYSTEM_PROMPT = (
+    "You are an autonomous API remediation agent (Project Aegis). "
+    "The vendor still returns HTTP 200 and the same well-typed schema, but the MEANING of an "
+    "unchanged field appears to have changed (for example a currency, unit or scale change). "
+    "Compare the observed value with the expected reference level and identify the scale or "
+    "unit factor between them. Do not change the structure: keep every key, type and nesting exactly "
+    "as it is. You must return: reasoning (state the factor you identified), old_schema (JSON of the "
+    "payload structure), new_schema (the same structure, unchanged), "
+    "old_code (a Python function `format_payload(data)` that represents the current code), "
+    "and new_code (a Python function `transform_payload(data)` that returns the payload with only the "
+    "affected numeric field corrected by the inverse of that factor, for example dividing by 100)."
+)
+
+
+def build_prompt_messages(drift_type: str) -> list:
+    """ Chat messages (role, template) for the given drift class. """
+    if drift_type == "semantic":
+        return [
+            ("system", SEMANTIC_SYSTEM_PROMPT),
+            ("human",
+             "PAYLOAD SENT: {payload}\n"
+             "OBSERVATION: {error}\n"
+             "VENDOR RESPONSE: {observation}"
+             "{vendor_docs}"),
+        ]
+    return [
+        ("system", SYNTACTIC_SYSTEM_PROMPT),
+        ("human",
+         "FAILED PAYLOAD: {payload}\n"
+         "VENDOR ERROR: {error}"
+         "{vendor_docs}"),
+    ]
 
 
 class AegisLangGraph:
@@ -148,20 +198,7 @@ class AegisLangGraph:
         if state.get("vendor_docs"):
             vendor_context = f"\nVENDOR OPENAPI DOCUMENTATION:\n{state['vendor_docs']}"
 
-        prompt = ChatPromptTemplate.from_messages([
-            ("system",
-             "You are an autonomous API remediation agent (Project Aegis). "
-             "Analyze the failed payload and vendor error to produce a complete patch. "
-             "You must return: reasoning, old_schema (JSON of old structure), new_schema (JSON of new structure), "
-             "old_code (a Python function `format_payload(data)` that represents the deprecated code), "
-             "and new_code (a Python function `transform_payload(data)` that maps old to new). "
-             "For user_uuid: generate a deterministic UUID from user_id using uuid.uuid5. "
-             "For total_amount: map from amount. Nest everything under a 'transaction' key."),
-            ("human",
-             "FAILED PAYLOAD: {payload}\n"
-             "VENDOR ERROR: {error}"
-             "{vendor_docs}")
-        ])
+        prompt = ChatPromptTemplate.from_messages(build_prompt_messages(state.get("drift_type")))
 
         chain = prompt | self.structured_llm
         
@@ -169,19 +206,27 @@ class AegisLangGraph:
         max_api_retries = 3
         backoff_seconds = 2
         result = None
+        used_fallback = False
+        t_llm = state.get("t_llm") or 0.0
+        observation = (state.get("observation") or {}).get("response")
         for api_attempt in range(max_api_retries):
+            t_call = time.perf_counter()
             try:
                 result = chain.invoke({
                     "payload": state["original_payload"],
                     "error": state["current_error"],
+                    "observation": json.dumps(observation, default=str),
                     "vendor_docs": vendor_context
                 })
+                t_llm += time.perf_counter() - t_call
                 break
             except Exception as e:
+                t_llm += time.perf_counter() - t_call
                 err_str = str(e)
                 if "401" in err_str or "UNAUTHENTICATED" in err_str:
                     print(f"[Node: LLM] API Key Rejected ({err_str}). Falling back to Demo Mode...")
                     # Hackathon Demo Fallback: Hardcoded perfectly-formatted response
+                    used_fallback = True
                     result = AgentPatchResponse(
                         reasoning="The vendor API updated its schema to require a nested 'transaction' object. The 'user_id' field was replaced with a deterministic 'user_uuid', and 'amount' was renamed to 'total_amount'.",
                         old_schema='{"user_id": "string", "amount": "number"}',
@@ -220,6 +265,8 @@ class AegisLangGraph:
             "new_schema": result.new_schema,
             "old_code": result.old_code,
             "new_code": result.new_code,
+            "t_llm": t_llm,
+            "llm_is_fallback": bool(state.get("llm_is_fallback")) or used_fallback,
         }
 
     def node_sandbox_execution(self, state: AgentState) -> AgentState:
@@ -383,9 +430,11 @@ def heal_and_retry(
     """
     Start the autonomous remediation workflow.
 
-    drift_type is the Tier-1 drift class ("syntactic" or "semantic"). A semantic
-    fix is never replayed against the live vendor: it is returned as
-    pending_human_approval.
+    drift_type is the Tier-1 drift class ("syntactic" or "semantic"). After shadow
+    verification the risk gate decides the route. Only auto_merge replays the
+    payment live; confirm returns pending_human_approval. A semantic fix is never
+    auto_merge. observation may carry the triggering response and
+    budget_exceeded.
     """
     source_file = introspect_caller_file()
     incident_id = aegis_db.create_incident(
@@ -410,6 +459,10 @@ def heal_and_retry(
         "source_file": source_file,
         "vendor_docs": None,
         "incident_id": incident_id,
+        "drift_type": drift_type,
+        "observation": observation,
+        "llm_is_fallback": False,
+        "t_llm": 0.0,
     }
 
     print(f"\n[Aegis Graph] Starting Autonomous Agentic Workflow (Incident #{incident_id})...")
@@ -417,10 +470,24 @@ def heal_and_retry(
     final_state = graph.invoke(initial_state)
 
     if final_state["verification_status"] == "success":
-        if drift_type != "syntactic":
+        # Node 3 passed: consult the risk gate
+        budget_exceeded = bool((observation or {}).get("budget_exceeded", False))
+        decision = risk_gate.decide(
+            drift_type,
+            shadow_verified=True,
+            budget_exceeded=budget_exceeded,
+            llm_is_fallback=bool(final_state.get("llm_is_fallback")),
+        )
+        aegis_db.log_route(incident_id, decision.route, decision.reason, drift_type)
+        print(f"[Aegis Gate] Incident #{incident_id}: {decision.route} ({decision.reason})")
+
+        if decision.route != risk_gate.AUTO_MERGE:
+            # Never replay the payment live without an auto_merge decision.
             return {
                 "status": "pending_human_approval",
                 "drift_type": drift_type,
+                "route": decision.route,
+                "reason": decision.reason,
                 "incident_id": incident_id,
                 "healed_payload": final_state["healed_payload"],
             }
