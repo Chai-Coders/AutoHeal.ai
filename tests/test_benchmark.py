@@ -4,7 +4,7 @@ import tempfile
 import time
 import unittest
 
-from benchmark import detectors, generator, metrics, multifield, run, tune
+from benchmark import bias, detectors, generator, metrics, multifield, run, tune
 from benchmark.generator import TrueEvent
 
 SIGMA = generator.SIGMA
@@ -202,6 +202,17 @@ class RunTests(unittest.TestCase):
             with open(os.path.join(tmp, "table4.csv"), newline="") as f:
                 self.assertEqual(next(csv.reader(f)), ["Metric", "B1", "B2", "Base", "Full"])
 
+    def test_report_has_every_table_with_provenance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report = os.path.join(tmp, "docs", "results.md")
+            run.main(["--seed", "3", "--out", tmp, "--seeds", "2", "--report", report])
+            text = open(report, encoding="utf-8").read()
+        for caption in ("Table 3.", "Table 4.", "Table 5.", "Table 6.", "Table 7."):
+            self.assertIn(caption, text)
+        self.assertIn("python -m benchmark.run --seed 3 --seeds 2 --report docs/results.md", text)
+        self.assertIn("Reporting seed: 3", text)
+        self.assertIn("Python " + __import__("platform").python_version(), text)
+
     def test_multiseed_summary(self):
         rows = run.multiseed(range(1, 4))
         self.assertEqual(rows[0][0], "Full system, 3 seeds")
@@ -275,6 +286,23 @@ class MultiFieldBenchmarkTests(unittest.TestCase):
         multi = next(t for t in truth if t.kind == "multi")
         hit = next(f for f in flags if multi.step <= f.step <= multi.step + 5 and f.cls == "semantic")
         self.assertTrue(hit.fields and set(hit.fields) <= set(multi.fields))
+
+
+class BiasTests(unittest.TestCase):
+    def test_resetting_the_reference_to_the_alarming_sample_inflates_false_alarms(self):
+        seeds = range(8)
+        literal = sum(bias.stationary_alarms(0.5, 5.0, False, s) for s in seeds) / 8
+        held = sum(bias.stationary_alarms(0.5, 5.0, True, s) for s in seeds) / 8
+        self.assertGreater(literal, 2 * held)
+        self.assertLess(held, 15)               # two-sided CUSUM, theory about 6.4 per 3000 events
+
+    def test_the_tuned_parameters_raise_no_false_alarm_on_stationary_noise(self):
+        self.assertEqual(sum(bias.stationary_alarms(1.0, 6.0, False, s) for s in range(8)), 0)
+
+    def test_table_shape(self):
+        rows = bias.compare(2)
+        self.assertEqual(len(rows), 1 + len(bias.PARAMS))
+        self.assertEqual(rows[1][:2], ["0.5", "5"])
 
 
 class TuningTests(unittest.TestCase):
