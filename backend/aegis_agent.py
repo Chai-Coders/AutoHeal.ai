@@ -167,11 +167,15 @@ def build_prompt_messages(drift_type: str) -> list:
     ]
 
 
+LLM_MODEL = "gemini-2.5-flash"
+LLM_TEMPERATURE = 0   # zero-temperature decoding
+
+
 class AegisLangGraph:
     def __init__(self):
         self.llm = ChatGoogleGenerativeAI(
-            model="gemini-2.5-flash",
-            temperature=0.1,
+            model=LLM_MODEL,
+            temperature=LLM_TEMPERATURE,
             api_key=os.getenv("GEMINI_API_KEY")
         )
         self.structured_llm = self.llm.with_structured_output(AgentPatchResponse)
@@ -413,6 +417,23 @@ def build_aegis_graph():
 
 
 
+def record_latency(incident_id: Optional[int], started: float, final_state: dict) -> dict:
+    """
+    Log end-to-end remediation time split into LLM time and everything else.
+    started is a time.perf_counter() value taken when remediation began.
+    """
+    t_total = time.perf_counter() - started
+    t_llm = float(final_state.get("t_llm") or 0.0)
+    latency = {"t_total_s": t_total, "t_llm_s": t_llm, "t_middleware_s": max(0.0, t_total - t_llm)}
+    if incident_id:
+        aegis_db.log_latency(incident_id, t_total, t_llm)
+    print(
+        f"[Aegis Latency] Incident #{incident_id}: T_total={t_total:.3f}s "
+        f"T_LLM={t_llm:.3f}s T_middleware={latency['t_middleware_s']:.3f}s"
+    )
+    return latency
+
+
 def apply_gate(incident_id: Optional[int], drift_type: str, observation: Optional[dict], final_state: dict):
     """
     Consult the risk gate after shadow verification and record the decision
@@ -447,6 +468,7 @@ def heal_and_retry(
     auto_merge. observation may carry the triggering response and
     budget_exceeded.
     """
+    started = time.perf_counter()
     source_file = introspect_caller_file()
     incident_id = aegis_db.create_incident(
         target_url, failed_payload, error_msg, source_file, drift_type=drift_type
@@ -479,6 +501,7 @@ def heal_and_retry(
     print(f"\n[Aegis Graph] Starting Autonomous Agentic Workflow (Incident #{incident_id})...")
 
     final_state = graph.invoke(initial_state)
+    record_latency(incident_id, started, final_state)
 
     if final_state["verification_status"] == "success":
         # Node 3 passed: consult the risk gate

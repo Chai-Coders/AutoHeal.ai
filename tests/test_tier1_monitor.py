@@ -258,5 +258,35 @@ class BudgetTests(unittest.TestCase):
         self.assertEqual(mon.baseline, 200.0)
 
 
+class OverheadTests(unittest.TestCase):
+    def test_observe_records_its_own_cost(self):
+        mon = Tier1Monitor(mu0=100)
+        self.assertEqual(mon.overhead_ms(), 0.0)
+        for _ in range(100):
+            mon.observe(resp(100.0))
+        self.assertEqual(mon.observe_count, 100)
+        self.assertGreater(mon.observe_total_s, 0.0)
+        self.assertGreater(mon.last_observe_s, 0.0)
+        self.assertAlmostEqual(mon.overhead_ms(), 1000 * mon.observe_total_s / 100)
+
+    def test_overhead_is_counted_for_alarms_too(self):
+        mon = Tier1Monitor(mu0=100)
+        mon.observe(resp(9900.0))
+        self.assertEqual(mon.observe_count, 1)
+
+    def test_per_request_overhead_is_far_below_a_millisecond_scale_budget(self):
+        mon = Tier1Monitor(mu0=100)
+        for _ in range(2000):
+            mon.observe(resp(100.0))
+        self.assertLess(mon.overhead_ms(), 5.0)   # generous bound; typically well under 0.1 ms
+
+    def test_reset_keeps_cumulative_overhead_counters_consistent(self):
+        mon = Tier1Monitor(mu0=100)
+        mon.observe(resp(100.0))
+        mon.reset()
+        self.assertEqual(mon.observe_count, 0)
+        self.assertEqual(mon.observe_total_s, 0.0)
+
+
 if __name__ == "__main__":
     unittest.main()

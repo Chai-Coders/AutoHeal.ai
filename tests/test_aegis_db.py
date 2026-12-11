@@ -21,7 +21,7 @@ CREATE TABLE incidents (
 """
 
 
-class AuditDbTests(unittest.TestCase):
+class DbTestCase(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.db_file = os.path.join(self._tmp.name, "audit.db")
@@ -35,6 +35,8 @@ class AuditDbTests(unittest.TestCase):
             os.environ["AUTOHEAL_DB_PATH"] = self._old_env
         self._tmp.cleanup()
 
+
+class AuditDbTests(DbTestCase):
     def _columns(self):
         conn = sqlite3.connect(self.db_file)
         cols = {r[1] for r in conn.execute("PRAGMA table_info(incidents)")}
@@ -102,6 +104,26 @@ class AuditDbTests(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["incident_id"], iid)
         self.assertEqual(rows[0]["policy"], '{"budget": 50, "k": 5}')
+
+
+class LatencyReportTests(DbTestCase):
+    def test_report_table_and_mean(self):
+        import latency_report
+        for total, llm in ((10.0, 8.0), (20.0, 12.0)):
+            iid = aegis_db.create_incident("u", {}, "e")
+            aegis_db.log_latency(iid, total, llm)
+        aegis_db.create_incident("u", {}, "e")  # no latency: excluded
+        data = latency_report.rows()
+        self.assertEqual(len(data), 2)
+        table = latency_report.format_table(data)
+        self.assertIn("mean", table)
+        self.assertIn("15.000s", table)      # mean total
+        self.assertIn("5.000s", table)       # mean middleware = 15 - 10
+        self.assertEqual(len(latency_report.rows(limit=1)), 1)
+
+    def test_empty_report(self):
+        import latency_report
+        self.assertIn("no incidents", latency_report.format_table(latency_report.rows()))
 
 
 if __name__ == "__main__":

@@ -1,3 +1,5 @@
+import contextlib
+import io
 import os
 import tempfile
 import unittest
@@ -12,12 +14,13 @@ PAYLOAD = {"user_id": 1, "amount": 99.0}
 
 
 class FakeGraph:
-    def __init__(self, status="success", fallback=False):
+    def __init__(self, status="success", fallback=False, t_llm=0.0):
         self.final = {
             "verification_status": status,
             "healed_payload": {"healed": True},
             "current_error": "dry run rejected",
             "llm_is_fallback": fallback,
+            "t_llm": t_llm,
         }
         self.state = None
 
@@ -100,6 +103,54 @@ class GateRoutingTests(AgentTestCase):
         self.assertEqual(graph.state["observation"], obs)
         self.assertFalse(graph.state["llm_is_fallback"])
         self.assertEqual(graph.state["t_llm"], 0.0)
+
+
+class LatencyTests(AgentTestCase):
+    def run_timed(self, graph, clock):
+        out = io.StringIO()
+        with mock.patch.object(aegis_agent.time, "perf_counter", side_effect=clock), \
+             contextlib.redirect_stdout(out):
+            try:
+                self.run_agent("syntactic", graph)
+            except Exception:
+                pass
+        return out.getvalue()
+
+    def test_total_llm_and_middleware_are_logged_to_the_db_and_console(self):
+        console = self.run_timed(FakeGraph(t_llm=8.5), [100.0, 109.812])
+        row = self.incident()
+        self.assertAlmostEqual(row["t_total_s"], 9.812)
+        self.assertAlmostEqual(row["t_llm_s"], 8.5)
+        self.assertIn("T_total=9.812s", console)
+        self.assertIn("T_LLM=8.500s", console)
+        self.assertIn("T_middleware=1.312s", console)
+
+    def test_latency_is_recorded_for_failed_runs_too(self):
+        self.run_timed(FakeGraph(status="failed", t_llm=2.0), [10.0, 14.0])
+        row = self.incident()
+        self.assertEqual(row["status"], "failed")
+        self.assertAlmostEqual(row["t_total_s"], 4.0)
+
+    def test_record_latency_without_an_incident_does_not_touch_the_db(self):
+        with mock.patch.object(aegis_agent.time, "perf_counter", return_value=5.0), \
+             contextlib.redirect_stdout(io.StringIO()):
+            latency = aegis_agent.record_latency(None, 1.0, {"t_llm": 1.5})
+        self.assertEqual(latency, {"t_total_s": 4.0, "t_llm_s": 1.5, "t_middleware_s": 2.5})
+        self.assertEqual(aegis_db.get_all_incidents(), [])
+
+    def test_middleware_time_never_goes_negative(self):
+        with mock.patch.object(aegis_agent.time, "perf_counter", return_value=2.0), \
+             contextlib.redirect_stdout(io.StringIO()):
+            latency = aegis_agent.record_latency(None, 1.0, {"t_llm": 5.0})
+        self.assertEqual(latency["t_middleware_s"], 0.0)
+
+
+class TemperatureTests(unittest.TestCase):
+    def test_llm_is_built_with_zero_temperature(self):
+        with mock.patch.object(aegis_agent, "ChatGoogleGenerativeAI") as llm_cls:
+            aegis_agent.AegisLangGraph()
+        self.assertEqual(llm_cls.call_args.kwargs["temperature"], 0)
+        self.assertEqual(aegis_agent.LLM_TEMPERATURE, 0)
 
 
 class FakePrompt:
