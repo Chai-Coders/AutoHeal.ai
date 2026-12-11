@@ -5,6 +5,7 @@ import os
 import json
 import asyncio
 import sys
+import time
 import traceback
 import uuid
 import httpx
@@ -14,7 +15,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from dotenv import load_dotenv
 
-from aegis_agent import apply_gate, build_aegis_graph
+from aegis_agent import apply_gate, build_aegis_graph, record_latency
 import aegis_db
 import gitops
 import policy
@@ -112,6 +113,8 @@ async def checkout_stream(scenario: str = "syntactic"):
 
         yield _event("aegis_init", "[AutoHeal.ai] Delegating to LangGraph Agent...", drift_type=drift_type)
 
+        started = time.perf_counter()
+        paced = 0.0   # demo pacing sleeps, excluded from the latency figures
         graph = build_aegis_graph()
         initial_state = {
             "original_payload": payload,
@@ -169,6 +172,9 @@ async def checkout_stream(scenario: str = "syntactic"):
                                      "[Node 3: Verification] Vendor rejected payload. Looping back to LLM...")
 
             await asyncio.sleep(0.8 * PACE)
+            paced += 0.8 * PACE
+
+        latency = record_latency(incident_id, started + paced, final_state)
 
         if final_state.get("verification_status") == "success":
             decision = apply_gate(incident_id, drift_type, observation, final_state)
@@ -183,7 +189,7 @@ async def checkout_stream(scenario: str = "syntactic"):
         else:
             aegis_db.update_incident_status(incident_id, "failed")
 
-        yield _event("done", "[AutoHeal.ai] Remediation complete.")
+        yield _event("done", "[AutoHeal.ai] Remediation complete.", latency=latency)
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
 

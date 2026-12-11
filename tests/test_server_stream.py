@@ -96,6 +96,15 @@ class SyntacticRunTests(StreamTestCase):
         row = self.incident()
         self.assertEqual((row["drift_type"], row["route"]), ("syntactic", "auto_merge"))
 
+    def test_latency_is_logged_and_sent_in_the_done_event(self):
+        events, *_ = self.run_stream("syntactic", vendor_400())
+        row = self.incident()
+        self.assertIsNotNone(row["t_total_s"])
+        self.assertIsNotNone(row["t_llm_s"])
+        latency = events[-1]["latency"]
+        self.assertEqual(set(latency), {"t_total_s", "t_llm_s", "t_middleware_s"})
+        self.assertAlmostEqual(latency["t_total_s"], row["t_total_s"])
+
     def test_the_payment_is_never_replayed(self):
         _, _, post, _ = self.run_stream("syntactic", vendor_400())
         self.assertEqual(post.call_count, 1)

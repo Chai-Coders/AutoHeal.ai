@@ -21,6 +21,7 @@ Algorithm (per event, CUSUM branch):
 """
 import os
 import threading
+import time
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -124,6 +125,9 @@ class Tier1Monitor:
     def reset(self):
         """ Forget all state (fingerprint, reference level, CUSUM sums, step counter). """
         self.step = 0
+        self.observe_count = 0
+        self.observe_total_s = 0.0
+        self.last_observe_s = 0.0
         self.base_fields: Optional[frozenset] = None
         self.target: Optional[float] = None if self.mu0 is None else float(self.mu0)
         self.s_pos = 0.0
@@ -149,7 +153,21 @@ class Tier1Monitor:
             self._clear_budget()
 
     def observe(self, response: dict) -> Optional[Candidate]:
-        """ Inspect one vendor response body. Returns a Candidate or None. """
+        """ Inspect one vendor response body. Returns a Candidate or None. Its own cost is recorded. """
+        started = time.perf_counter()
+        try:
+            return self._observe(response)
+        finally:
+            elapsed = time.perf_counter() - started
+            self.last_observe_s = elapsed
+            self.observe_total_s += elapsed
+            self.observe_count += 1
+
+    def overhead_ms(self) -> float:
+        """ Mean time spent in observe() per response, in milliseconds (the per-request monitoring cost). """
+        return 1000.0 * self.observe_total_s / self.observe_count if self.observe_count else 0.0
+
+    def _observe(self, response: dict) -> Optional[Candidate]:
         with self._lock:
             self.step += 1
             fields = flatten_fields(response)
