@@ -35,6 +35,12 @@
   <script type="text/babel" data-presets="react">
     const { useState, useEffect, useRef } = React;
 
+    // ── Tenant scoping: ?tenant=<id> selects the tenant; every API call carries it ──
+    const TENANT = new URLSearchParams(window.location.search).get('tenant') || '';
+    const CHANNEL_NAME = TENANT ? `autoheal_stream:${TENANT}` : 'autoheal_stream';
+    const api = (url, opts = {}) =>
+      fetch(url, TENANT ? { ...opts, headers: { ...(opts.headers || {}), 'X-Tenant-ID': TENANT } } : opts);
+
     // ── Diff Pane Component ──
     function DiffPane({ title, leftLabel, rightLabel, leftContent, rightContent, language }) {
       const leftRef = useRef(null);
@@ -213,7 +219,7 @@
       // --- Governance state: initial load, polling, 1s tick for the countdown ---
       const fetchGovState = async () => {
         try {
-          const res = await fetch('/api/state');
+          const res = await api('/api/state');
           setGovState(await res.json());
           setGovFetchedAt(Date.now());
         } catch (e) { console.error(e); }
@@ -227,14 +233,14 @@
 
       const handleConfirmBaseline = async () => {
         setBusyConfirm(true);
-        try { await fetch('/api/confirm-baseline', { method: 'POST' }); await fetchGovState(); }
+        try { await api('/api/confirm-baseline', { method: 'POST' }); await fetchGovState(); }
         finally { setBusyConfirm(false); }
       };
 
       const handleRollback = async (prNumber) => {
         setRollbackBusy(true);
         try {
-          const res = await fetch(`/api/rollback/${prNumber}`, { method: 'POST' });
+          const res = await api(`/api/rollback/${prNumber}`, { method: 'POST' });
           const data = await res.json();
           setRollbackMsg(m => ({ ...m, [prNumber]: res.ok ? 'Revert PR opened.' : (data.message || 'Rollback failed.') }));
           await fetchGovState();
@@ -245,7 +251,7 @@
 
       // --- Broadcast Channel Listener ---
       useEffect(() => {
-        const channel = new BroadcastChannel('autoheal_stream');
+        const channel = new BroadcastChannel(CHANNEL_NAME);
         channel.onmessage = (event) => {
           if (event.data.type === 'simulation_start') {
             setLogs([]); setOldSchema(""); setNewSchema("");
@@ -280,7 +286,7 @@
 
       const fetchIncidents = async () => {
         try {
-          const res = await fetch('/api/incidents');
+          const res = await api('/api/incidents');
           const data = await res.json();
           setIncidents(data);
         } catch(e) { console.error(e); }
@@ -289,7 +295,7 @@
       const handleMergePR = async () => {
         setIsMerging(true);
         try {
-          const response = await fetch('/api/approve-pr', {
+          const response = await api('/api/approve-pr', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({

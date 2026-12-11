@@ -22,7 +22,11 @@ INCIDENT_MIGRATION_COLUMNS = {
     "t_total_s":    "REAL",   # end-to-end remediation time (seconds)
     "t_llm_s":      "REAL",   # time spent inside LLM calls (seconds)
     "llm_is_fallback": "INTEGER",  # 1 if a canned demo patch was used instead of a live model call
+    "tenant":       "TEXT",   # which tenant the incident belongs to (NULL on old rows = "default")
 }
+
+DEFAULT_TENANT = "default"
+_TENANT_SQL = "COALESCE(i.tenant, 'default') = ?"
 
 # Same idea for pr_history: PR number, merge commit and the end of the rollback window.
 PR_MIGRATION_COLUMNS = {
@@ -112,13 +116,14 @@ def create_incident(
     error_message: str,
     source_file: str = None,
     drift_type: str = "syntactic",
+    tenant: str = DEFAULT_TENANT,
 ) -> int:
     """ Create a new incident. """
     conn = get_connection()
     cur = conn.execute(
-        "INSERT INTO incidents (target_url, original_payload, error_message, source_file, drift_type) "
-        "VALUES (?, ?, ?, ?, ?)",
-        (target_url, json.dumps(original_payload), error_message, source_file, drift_type)
+        "INSERT INTO incidents (target_url, original_payload, error_message, source_file, drift_type, tenant) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (target_url, json.dumps(original_payload), error_message, source_file, drift_type, tenant)
     )
     conn.commit()
     incident_id = cur.lastrowid
@@ -236,12 +241,18 @@ def log_pr(
     conn.close()
 
 
-def get_pr_by_number(pr_number: int) -> dict:
-    """ Latest pr_history row for a GitHub PR number, or None. """
+def get_pr_by_number(pr_number: int, tenant: str = None) -> dict:
+    """ Latest pr_history row for a GitHub PR number, or None. With a tenant, only that tenant's PRs. """
     conn = get_connection()
-    row = conn.execute(
-        "SELECT * FROM pr_history WHERE pr_number = ? ORDER BY id DESC LIMIT 1", (pr_number,)
-    ).fetchone()
+    if tenant is None:
+        row = conn.execute(
+            "SELECT * FROM pr_history WHERE pr_number = ? ORDER BY id DESC LIMIT 1", (pr_number,)
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT p.* FROM pr_history p JOIN incidents i ON i.id = p.incident_id "
+            f"WHERE p.pr_number = ? AND {_TENANT_SQL} ORDER BY p.id DESC LIMIT 1", (pr_number, tenant)
+        ).fetchone()
     conn.close()
     return dict(row) if row else None
 
@@ -254,45 +265,61 @@ def update_pr_status(pr_number: int, status: str):
     conn.close()
 
 
-def get_all_incidents(limit: int = 50) -> list[dict]:
-    """ Fetch recent incidents. """
+def get_all_incidents(limit: int = 50, tenant: str = None) -> list[dict]:
+    """ Fetch recent incidents. With a tenant, only that tenant's incidents. """
     conn = get_connection()
-    rows = conn.execute(
-        "SELECT * FROM incidents ORDER BY id DESC LIMIT ?", (limit,)
-    ).fetchall()
+    if tenant is None:
+        rows = conn.execute("SELECT * FROM incidents ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    else:
+        rows = conn.execute(
+            f"SELECT i.* FROM incidents i WHERE {_TENANT_SQL} ORDER BY i.id DESC LIMIT ?", (tenant, limit)
+        ).fetchall()
     conn.close()
     return [dict(r) for r in rows]
 
 
-def get_pending_approvals(limit: int = 20) -> list[dict]:
+def get_pending_approvals(limit: int = 20, tenant: str = None) -> list[dict]:
     """ Healed incidents routed to confirm that no human has approved yet (no opened / auto-merged PR). """
     conn = get_connection()
+    where, args = ("", [])
+    if tenant is not None:
+        where, args = (f"AND {_TENANT_SQL}", [tenant])
     rows = conn.execute(
-        """SELECT i.* FROM incidents i
+        f"""SELECT i.* FROM incidents i
            WHERE i.route = 'confirm' AND i.status = 'healed'
              AND NOT EXISTS (SELECT 1 FROM pr_history p
                              WHERE p.incident_id = i.id AND p.status IN ('opened', 'auto_merged'))
-           ORDER BY i.id DESC LIMIT ?""", (limit,)
+             {where}
+           ORDER BY i.id DESC LIMIT ?""", (*args, limit)
     ).fetchall()
     conn.close()
     return [dict(r) for r in rows]
 
 
-def get_rollback_candidates(limit: int = 10) -> list[dict]:
+def get_rollback_candidates(limit: int = 10, tenant: str = None) -> list[dict]:
     """ Auto-merged PRs (newest first) with their rollback deadline; the caller decides if it has passed. """
     conn = get_connection()
-    rows = conn.execute(
-        "SELECT * FROM pr_history WHERE status = 'auto_merged' AND pr_number IS NOT NULL "
-        "ORDER BY id DESC LIMIT ?", (limit,)
-    ).fetchall()
+    if tenant is None:
+        rows = conn.execute(
+            "SELECT * FROM pr_history WHERE status = 'auto_merged' AND pr_number IS NOT NULL "
+            "ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT p.* FROM pr_history p JOIN incidents i ON i.id = p.incident_id "
+            f"WHERE p.status = 'auto_merged' AND p.pr_number IS NOT NULL AND {_TENANT_SQL} "
+            "ORDER BY p.id DESC LIMIT ?", (tenant, limit)
+        ).fetchall()
     conn.close()
     return [dict(r) for r in rows]
 
 
-def get_incident_detail(incident_id: int) -> dict:
-    """ Fetch detailed incident history. """
+def get_incident_detail(incident_id: int, tenant: str = None) -> dict:
+    """ Fetch detailed incident history. With a tenant, None unless the incident belongs to it. """
     conn = get_connection()
     incident = conn.execute("SELECT * FROM incidents WHERE id = ?", (incident_id,)).fetchone()
+    if incident and tenant is not None and (incident["tenant"] or DEFAULT_TENANT) != tenant:
+        incident = None
     if not incident:
         conn.close()
         return None

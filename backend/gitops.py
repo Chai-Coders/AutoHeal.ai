@@ -159,12 +159,12 @@ class GitOps:
         updated = f"{current.decoded_content.decode('utf-8')}\n\n{PATCH_MARKER}\n{code}\n"
         repo.update_file(path=current.path, message=message, content=updated, sha=current.sha, branch=branch)
 
-    def rollback(self, pr_number: int) -> PRResult:
+    def rollback(self, pr_number: int, tenant: Optional[str] = None) -> PRResult:
         """
         Open a revert PR for an auto-merged PR. Refused once the rollback window has
         passed, for unknown PRs, and for PRs that were not auto-merged.
         """
-        record = aegis_db.get_pr_by_number(pr_number)
+        record = aegis_db.get_pr_by_number(pr_number, tenant)   # another tenant's PR looks unknown
         if record is None:
             raise RollbackRefused(f"PR #{pr_number} is not known")
         if record["status"] != AUTO_MERGED:

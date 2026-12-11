@@ -471,7 +471,8 @@ def heal_and_retry(
     started = time.perf_counter()
     source_file = introspect_caller_file()
     incident_id = aegis_db.create_incident(
-        target_url, failed_payload, error_msg, source_file, drift_type=drift_type
+        target_url, failed_payload, error_msg, source_file, drift_type=drift_type,
+        tenant=(observation or {}).get("tenant", aegis_db.DEFAULT_TENANT),
     )
 
     graph = build_aegis_graph()
