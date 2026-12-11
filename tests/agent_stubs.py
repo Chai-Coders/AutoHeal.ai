@@ -27,4 +27,7 @@ def import_agent():
     stubs = {name: mock.MagicMock() for name in _STUBBED}
     stubs["langchain_core.tools"].tool = lambda fn: fn  # used as a decorator at import time
     with mock.patch.dict(sys.modules, stubs):
-        return importlib.import_module("aegis_agent")
+        module = importlib.import_module("aegis_agent")
+    # patch.dict drops modules added inside it on exit; keep the agent importable
+    sys.modules["aegis_agent"] = module
+    return module

@@ -23,6 +23,13 @@ INCIDENT_MIGRATION_COLUMNS = {
     "t_llm_s":      "REAL",   # time spent inside LLM calls (seconds)
 }
 
+# Same idea for pr_history: PR number, merge commit and the end of the rollback window.
+PR_MIGRATION_COLUMNS = {
+    "pr_number":         "INTEGER",
+    "merge_sha":         "TEXT",
+    "rollback_deadline": "REAL",   # unix time after which rollback is refused
+}
+
 
 def get_db_path() -> str:
     """ Database location. AUTOHEAL_DB_PATH overrides the default (used by tests). """
@@ -89,11 +96,12 @@ def _create_tables(conn: sqlite3.Connection):
 
 
 def _migrate(conn: sqlite3.Connection):
-    """ Add any missing incident columns to a database created by an older version. """
-    existing = {row["name"] for row in conn.execute("PRAGMA table_info(incidents)")}
-    for column, sql_type in INCIDENT_MIGRATION_COLUMNS.items():
-        if column not in existing:
-            conn.execute(f"ALTER TABLE incidents ADD COLUMN {column} {sql_type}")
+    """ Add any missing columns to a database created by an older version. """
+    for table, columns in (("incidents", INCIDENT_MIGRATION_COLUMNS), ("pr_history", PR_MIGRATION_COLUMNS)):
+        existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+        for column, sql_type in columns.items():
+            if column not in existing:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {sql_type}")
     conn.commit()
 
 
@@ -198,13 +206,41 @@ def log_agent_step(
     conn.close()
 
 
-def log_pr(incident_id: int, branch_name: str, target_file: str, pr_url: str = None, status: str = "pending"):
+def log_pr(
+    incident_id: int,
+    branch_name: str,
+    target_file: str,
+    pr_url: str = None,
+    status: str = "pending",
+    pr_number: int = None,
+    merge_sha: str = None,
+    rollback_deadline: float = None,
+):
     """ Log PR creation. """
     conn = get_connection()
     conn.execute(
-        "INSERT INTO pr_history (incident_id, branch_name, target_file, pr_url, status) VALUES (?, ?, ?, ?, ?)",
-        (incident_id, branch_name, target_file, pr_url, status)
+        "INSERT INTO pr_history (incident_id, branch_name, target_file, pr_url, status, "
+        "pr_number, merge_sha, rollback_deadline) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (incident_id, branch_name, target_file, pr_url, status, pr_number, merge_sha, rollback_deadline)
     )
+    conn.commit()
+    conn.close()
+
+
+def get_pr_by_number(pr_number: int) -> dict:
+    """ Latest pr_history row for a GitHub PR number, or None. """
+    conn = get_connection()
+    row = conn.execute(
+        "SELECT * FROM pr_history WHERE pr_number = ? ORDER BY id DESC LIMIT 1", (pr_number,)
+    ).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def update_pr_status(pr_number: int, status: str):
+    """ Set the status of every pr_history row for a GitHub PR number. """
+    conn = get_connection()
+    conn.execute("UPDATE pr_history SET status = ? WHERE pr_number = ?", (status, pr_number))
     conn.commit()
     conn.close()
 

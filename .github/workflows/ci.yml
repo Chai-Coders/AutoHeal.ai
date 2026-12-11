@@ -14,6 +14,6 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install dependencies
-        run: pip install fastapi uvicorn httpx pydantic
+        run: pip install fastapi uvicorn httpx pydantic python-dotenv
       - name: Unit tests
         run: python -m unittest discover -s tests -t . -v
