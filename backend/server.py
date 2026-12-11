@@ -6,15 +6,19 @@ import json
 import asyncio
 import sys
 import traceback
+import uuid
+import httpx
 from fastapi import FastAPI
 from fastapi.responses import StreamingResponse, HTMLResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from dotenv import load_dotenv
 
-from aegis_agent import build_aegis_graph
+from aegis_agent import apply_gate, build_aegis_graph
 import aegis_db
 import gitops
+import policy
+import product_backend
 
 load_dotenv()
 
@@ -33,38 +37,84 @@ def serve_dashboard():
         return HTMLResponse(f.read())
 
 
+PACE = float(os.getenv("AUTOHEAL_STREAM_PACE", "1"))   # multiplier on the demo delays; 0 disables them
+
+
+def _event(step: str, msg: str, **extra) -> str:
+    return f"data: {json.dumps({'step': step, 'msg': msg, **extra}, default=str)}\n\n"
+
+
 @app.get("/api/checkout-stream")
-async def checkout_stream():
-    """ Stream execution steps to the frontend via SSE. """
+async def checkout_stream(scenario: str = "syntactic"):
+    """
+    Stream a real remediation run to the frontend via SSE.
+
+    scenario=syntactic: send the legacy payload to the vendor; an HTTP 400 starts the agent.
+    scenario=semantic:  send a valid payload; the Tier-1 monitor inspects the HTTP 200 body
+                        and starts the agent only if it flags drift.
+    Nothing is replayed live: a payment is never charged from this stream.
+    """
     async def event_generator():
-
-        yield f"data: {json.dumps({'step': 'system', 'msg': '[Product Backend] User clicked Checkout. Initiating payment to Vendor API...'})}\n\n"
-        await asyncio.sleep(1)
-
-        old_cart_payload = {"user_id": 12345, "amount": 99.00}
-        target_url = "http://127.0.0.1:8000/pay"
-        error_details = (
-            "Schema Validation Failed: 'amount' and 'user_id' at the root level "
-            "are deprecated. You must pass a nested 'transaction' object containing "
-            "'total_amount' and 'user_uuid'."
-        )
-
-        # fetch caller file path
+        target_url = product_backend.TARGET_URL
         source_file = "backend/product_backend.py"
+        monitor = product_backend.get_monitor()
 
+        yield _event("system", "[Product Backend] User clicked Checkout. Initiating payment to Vendor API...")
+        await asyncio.sleep(1 * PACE)
 
-        incident_id = aegis_db.create_incident(target_url, old_cart_payload, error_details, source_file)
+        if scenario == "semantic":
+            payload = {"transaction": {
+                "total_amount": 99.00,
+                "user_uuid": str(uuid.uuid5(uuid.NAMESPACE_DNS, "12345")),
+            }}
+        else:
+            payload = {"user_id": 12345, "amount": 99.00}
 
+        try:
+            response = await asyncio.to_thread(httpx.post, target_url, json=payload)
+        except httpx.HTTPError as e:
+            yield _event("error", f"[Product Backend] Vendor unreachable: {e}")
+            yield _event("done", "[AutoHeal.ai] Stopped: no vendor response.")
+            return
 
-        yield f"data: {json.dumps({'step': 'error', 'msg': '[HTTP 400] Vendor schema drift detected.', 'payload': old_cart_payload})}\n\n"
-        await asyncio.sleep(1.5)
+        drift_type, observation, error_details = None, None, None
+        if response.status_code == 400:
+            try:
+                error_details = response.json().get("detail", response.text)
+            except ValueError:
+                error_details = response.text
+            drift_type = "syntactic"
+            observation = {"budget_exceeded": monitor.budget_exceeded}
+            yield _event("error", "[HTTP 400] Vendor schema drift detected.", payload=payload)
+        elif response.status_code == 200:
+            try:
+                body = response.json()
+            except ValueError:
+                body = None
+            candidate = monitor.observe(body) if isinstance(body, dict) else None
+            if candidate is None:
+                yield _event("no_drift", "[Tier-1] Vendor responded HTTP 200. No drift detected.", response=body)
+                yield _event("done", "[AutoHeal.ai] Remediation not needed.")
+                return
+            drift_type = candidate.drift_type
+            error_details = product_backend.describe_candidate(candidate)
+            observation = {"response": body, "candidate": candidate, "budget_exceeded": candidate.budget_exceeded}
+            yield _event("error", f"[Tier-1] {drift_type.capitalize()} drift candidate on an HTTP 200 response.",
+                         payload=payload, drift_type=drift_type)
+        else:
+            yield _event("error", f"[HTTP {response.status_code}] Unhandled vendor error.")
+            yield _event("done", "[AutoHeal.ai] Stopped: not a drift condition.")
+            return
 
-        yield f"data: {json.dumps({'step': 'aegis_init', 'msg': '[AutoHeal.ai] Intercepted crash. Delegating to LangGraph Agent...'})}\n\n"
+        incident_id = aegis_db.create_incident(
+            target_url, payload, error_details, source_file, drift_type=drift_type)
+        await asyncio.sleep(1.5 * PACE)
 
-        # initialize the state machine
+        yield _event("aegis_init", "[AutoHeal.ai] Delegating to LangGraph Agent...", drift_type=drift_type)
+
         graph = build_aegis_graph()
         initial_state = {
-            "original_payload": old_cart_payload,
+            "original_payload": payload,
             "current_error": error_details,
             "target_url": target_url,
             "retry_count": 0,
@@ -79,37 +129,69 @@ async def checkout_stream():
             "source_file": source_file,
             "vendor_docs": None,
             "incident_id": incident_id,
+            "drift_type": drift_type,
+            "observation": observation,
+            "llm_is_fallback": False,
+            "t_llm": 0.0,
         }
+        final_state = dict(initial_state)
 
         # stream active nodes
         for event in graph.stream(initial_state):
             for node_name, state_update in event.items():
+                final_state.update(state_update)
                 if node_name == "fetch_docs":
-                    yield f"data: {json.dumps({'step': 'node_tool', 'msg': '[Node 0: Tool] Fetching vendor OpenAPI documentation...'})}\n\n"
+                    yield _event("node_tool", "[Node 0: Tool] Fetching vendor OpenAPI documentation...")
 
                 elif node_name == "diagnose":
-                    yield f"data: {json.dumps({'step': 'node_llm', 'msg': '[Node 1: LLM] Diagnosing drift and generating patch...', 'code': state_update.get('new_code'), 'old_schema': state_update.get('old_schema'), 'new_schema': state_update.get('new_schema'), 'old_code': state_update.get('old_code'), 'new_code': state_update.get('new_code'), 'source_file': source_file})}\n\n"
+                    yield _event(
+                        "node_llm", "[Node 1: LLM] Diagnosing drift and generating patch...",
+                        code=state_update.get("new_code"), old_schema=state_update.get("old_schema"),
+                        new_schema=state_update.get("new_schema"), old_code=state_update.get("old_code"),
+                        new_code=state_update.get("new_code"), source_file=source_file,
+                    )
 
                 elif node_name == "sandbox":
-                    healed = state_update.get('healed_payload')
-                    err = state_update.get('current_error')
+                    healed = state_update.get("healed_payload")
+                    err = state_update.get("current_error")
                     if healed:
-                        yield f"data: {json.dumps({'step': 'node_sandbox', 'msg': '[Node 2: Sandbox] AI code executed successfully in restricted scope.', 'healed_payload': healed})}\n\n"
+                        yield _event("node_sandbox", "[Node 2: Sandbox] Generated code executed in restricted scope.",
+                                     healed_payload=healed)
                     else:
-                        yield f"data: {json.dumps({'step': 'node_sandbox_error', 'msg': f'[Node 2: Sandbox] Execution failed: {err}'})}\n\n"
+                        yield _event("node_sandbox_error", f"[Node 2: Sandbox] Execution failed: {err}")
 
                 elif node_name == "verify":
-                    status = state_update.get('verification_status')
-                    if status == 'success':
-                        yield f"data: {json.dumps({'step': 'node_verify_success', 'msg': '[Node 3: Verification] Vendor accepted healed payload via dry-run! Zero downtime.'})}\n\n"
+                    if state_update.get("verification_status") == "success":
+                        yield _event("node_verify_success",
+                                     "[Node 3: Verification] Vendor accepted healed payload via dry-run!")
                     else:
-                        yield f"data: {json.dumps({'step': 'node_verify_fail', 'msg': '[Node 3: Verification] Vendor rejected payload. Looping back to LLM...'})}\n\n"
+                        yield _event("node_verify_fail",
+                                     "[Node 3: Verification] Vendor rejected payload. Looping back to LLM...")
 
-            await asyncio.sleep(0.8)
+            await asyncio.sleep(0.8 * PACE)
 
-        yield f"data: {json.dumps({'step': 'done', 'msg': '[AutoHeal.ai] Remediation complete.'})}\n\n"
+        if final_state.get("verification_status") == "success":
+            decision = apply_gate(incident_id, drift_type, observation, final_state)
+            yield _event(
+                "gate", f"[Risk Gate] {decision.route}: {decision.reason}",
+                route=decision.route, reason=decision.reason, drift_type=drift_type,
+                budget_exceeded=bool((observation or {}).get("budget_exceeded", False)),
+            )
+            if decision.route != "auto_merge":
+                yield _event("pending_approval",
+                             "[AutoHeal.ai] Held for human approval. The payment was not replayed.")
+        else:
+            aegis_db.update_incident_status(incident_id, "failed")
+
+        yield _event("done", "[AutoHeal.ai] Remediation complete.")
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
+
+
+@app.get("/api/policy")
+async def get_policy():
+    """ The active autonomy policy (Tier-1 parameters, gate rules, GitOps settings). """
+    return JSONResponse(policy.current_policy())
 
 
 

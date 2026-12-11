@@ -20,6 +20,7 @@ from langchain_core.tools import tool
 from dotenv import load_dotenv
 
 import aegis_db
+import policy
 import risk_gate
 
 # Avoid unicode encode errors on Windows
@@ -420,6 +421,24 @@ def build_aegis_graph():
 
 
 
+def apply_gate(incident_id: Optional[int], drift_type: str, observation: Optional[dict], final_state: dict):
+    """
+    Consult the risk gate after shadow verification and record the decision
+    (route, reason and the policy it ran under) in the audit log.
+    """
+    decision = risk_gate.decide(
+        drift_type,
+        shadow_verified=final_state.get("verification_status") == "success",
+        budget_exceeded=bool((observation or {}).get("budget_exceeded", False)),
+        llm_is_fallback=bool(final_state.get("llm_is_fallback")),
+    )
+    if incident_id:
+        aegis_db.log_route(incident_id, decision.route, decision.reason, drift_type)
+        aegis_db.log_policy(policy.current_policy(), incident_id)
+    print(f"[Aegis Gate] Incident #{incident_id}: {decision.route} ({decision.reason})")
+    return decision
+
+
 def heal_and_retry(
     failed_payload: dict,
     error_msg: str,
@@ -471,15 +490,7 @@ def heal_and_retry(
 
     if final_state["verification_status"] == "success":
         # Node 3 passed: consult the risk gate
-        budget_exceeded = bool((observation or {}).get("budget_exceeded", False))
-        decision = risk_gate.decide(
-            drift_type,
-            shadow_verified=True,
-            budget_exceeded=budget_exceeded,
-            llm_is_fallback=bool(final_state.get("llm_is_fallback")),
-        )
-        aegis_db.log_route(incident_id, decision.route, decision.reason, drift_type)
-        print(f"[Aegis Gate] Incident #{incident_id}: {decision.route} ({decision.reason})")
+        decision = apply_gate(incident_id, drift_type, observation, final_state)
 
         if decision.route != risk_gate.AUTO_MERGE:
             # Never replay the payment live without an auto_merge decision.
