@@ -21,6 +21,7 @@ INCIDENT_MIGRATION_COLUMNS = {
     "route_reason": "TEXT",   # human-readable reason for the route
     "t_total_s":    "REAL",   # end-to-end remediation time (seconds)
     "t_llm_s":      "REAL",   # time spent inside LLM calls (seconds)
+    "llm_is_fallback": "INTEGER",  # 1 if a canned demo patch was used instead of a live model call
 }
 
 # Same idea for pr_history: PR number, merge commit and the end of the rollback window.
@@ -147,6 +148,14 @@ def log_route(incident_id: int, route: str, route_reason: str, drift_type: str =
             "UPDATE incidents SET route = ?, route_reason = ?, drift_type = ? WHERE id = ?",
             (route, route_reason, drift_type, incident_id)
         )
+    conn.commit()
+    conn.close()
+
+
+def flag_fallback(incident_id: int):
+    """ Mark an incident as having used the demo fallback patch (never auto-merged). """
+    conn = get_connection()
+    conn.execute("UPDATE incidents SET llm_is_fallback = 1 WHERE id = ?", (incident_id,))
     conn.commit()
     conn.close()
 

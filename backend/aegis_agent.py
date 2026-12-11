@@ -226,8 +226,13 @@ class AegisLangGraph:
                 t_llm += time.perf_counter() - t_call
                 err_str = str(e)
                 if "401" in err_str or "UNAUTHENTICATED" in err_str:
-                    print(f"[Node: LLM] API Key Rejected ({err_str}). Falling back to Demo Mode...")
-                    # Hackathon Demo Fallback: Hardcoded perfectly-formatted response
+                    if not policy.demo_fallback_enabled() or state.get("drift_type") == "semantic":
+                        raise RuntimeError(
+                            "LLM API key rejected (401). The demo fallback patch is disabled "
+                            "(set AUTOHEAL_DEMO_FALLBACK=1 to enable it; it is never used for semantic drift)."
+                        ) from e
+                    print(f"[Node: LLM] API Key Rejected ({err_str}). Using the DEMO FALLBACK patch (AUTOHEAL_DEMO_FALLBACK=1)...")
+                    # Demo fallback: canned patch for the reference schema change. Never auto-merged.
                     used_fallback = True
                     result = AgentPatchResponse(
                         reasoning="The vendor API updated its schema to require a nested 'transaction' object. The 'user_id' field was replaced with a deterministic 'user_uuid', and 'amount' was renamed to 'total_amount'.",
@@ -248,13 +253,15 @@ class AegisLangGraph:
                     print(f"[Node: LLM] API call failed on attempt {api_attempt + 1}: {e}")
 
         print(f"[Node: LLM] Reasoning: {result.reasoning}")
+        if used_fallback and state.get("incident_id"):
+            aegis_db.flag_fallback(state["incident_id"])
 
         if state.get("incident_id"):
             aegis_db.log_agent_step(
                 incident_id=state["incident_id"],
                 step_name="diagnose",
                 attempt=attempt,
-                reasoning=result.reasoning,
+                reasoning=("[DEMO FALLBACK] " if used_fallback else "") + result.reasoning,
                 old_schema=json.loads(result.old_schema) if result.old_schema else None,
                 new_schema=json.loads(result.new_schema) if result.new_schema else None,
                 old_code=result.old_code,
