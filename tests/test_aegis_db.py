@@ -106,6 +106,24 @@ class AuditDbTests(DbTestCase):
         self.assertEqual(rows[0]["policy"], '{"budget": 50, "k": 5}')
 
 
+class OrderingTests(DbTestCase):
+    def test_latest_incident_is_the_newest_even_within_the_same_second(self):
+        ids = [aegis_db.create_incident("u", {"n": i}, "e") for i in range(5)]
+        newest_first = [r["id"] for r in aegis_db.get_all_incidents()]
+        self.assertEqual(newest_first, sorted(ids, reverse=True))
+        self.assertEqual(aegis_db.get_all_incidents(limit=1)[0]["id"], ids[-1])
+
+    def test_steps_and_prs_keep_insertion_order(self):
+        iid = aegis_db.create_incident("u", {}, "e")
+        for name in ("fetch_docs", "diagnose", "sandbox", "verify"):
+            aegis_db.log_agent_step(iid, name)
+        aegis_db.log_pr(iid, "b1", "f", status="a")
+        aegis_db.log_pr(iid, "b2", "f", status="b")
+        detail = aegis_db.get_incident_detail(iid)
+        self.assertEqual([s["step_name"] for s in detail["steps"]], ["fetch_docs", "diagnose", "sandbox", "verify"])
+        self.assertEqual([p["status"] for p in detail["prs"]], ["a", "b"])
+
+
 class LatencyReportTests(DbTestCase):
     def test_report_table_and_mean(self):
         import latency_report
