@@ -373,10 +373,24 @@ def build_aegis_graph():
 
 
 
-def heal_and_retry(failed_payload: dict, error_msg: str, target_url: str) -> dict:
-    """ Start the autonomous remediation workflow. """
+def heal_and_retry(
+    failed_payload: dict,
+    error_msg: str,
+    target_url: str,
+    drift_type: str = "syntactic",
+    observation: Optional[dict] = None,
+) -> dict:
+    """
+    Start the autonomous remediation workflow.
+
+    drift_type is the Tier-1 drift class ("syntactic" or "semantic"). A semantic
+    fix is never replayed against the live vendor: it is returned as
+    pending_human_approval.
+    """
     source_file = introspect_caller_file()
-    incident_id = aegis_db.create_incident(target_url, failed_payload, error_msg, source_file)
+    incident_id = aegis_db.create_incident(
+        target_url, failed_payload, error_msg, source_file, drift_type=drift_type
+    )
 
     graph = build_aegis_graph()
 
@@ -403,6 +417,13 @@ def heal_and_retry(failed_payload: dict, error_msg: str, target_url: str) -> dic
     final_state = graph.invoke(initial_state)
 
     if final_state["verification_status"] == "success":
+        if drift_type != "syntactic":
+            return {
+                "status": "pending_human_approval",
+                "drift_type": drift_type,
+                "incident_id": incident_id,
+                "healed_payload": final_state["healed_payload"],
+            }
         retry_response = httpx.post(target_url, json=final_state["healed_payload"])
         return retry_response.json()
     else:

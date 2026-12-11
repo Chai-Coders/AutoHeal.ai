@@ -1,50 +1,118 @@
 import sys
 import httpx
-import aegis_agent
+
+from tier1_monitor import Candidate, Tier1Monitor
 
 # Avoid unicode encode errors on Windows
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
 
+TARGET_URL = "http://127.0.0.1:8000/pay"
+
+_monitor = None
+
+
+def get_monitor() -> Tier1Monitor:
+    """ Process-wide Tier-1 monitor, built from TIER1_* env vars on first use. """
+    global _monitor
+    if _monitor is None:
+        _monitor = Tier1Monitor.from_env()
+    return _monitor
+
+
+def _get_agent(agent):
+    if agent is not None:
+        return agent
+    import aegis_agent  # imported lazily: it needs the LLM stack
+    return aegis_agent
+
+
+def describe_candidate(candidate: Candidate) -> str:
+    """ Human-readable description of a Tier-1 candidate, passed to the agent as the error text. """
+    if candidate.drift_type == "syntactic":
+        return (
+            "Response structure changed (HTTP 200). "
+            f"Added fields: {candidate.detail.get('added', [])}. "
+            f"Removed fields: {candidate.detail.get('removed', [])}."
+        )
+    return (
+        "Semantic drift suspected (HTTP 200, schema unchanged). "
+        f"Detector: {candidate.source}, statistic {candidate.statistic:.1f}. "
+        f"Observed value {candidate.detail.get('value')} against reference "
+        f"{candidate.detail.get('reference', candidate.detail.get('baseline'))}."
+    )
+
+
+def _heal(agent, payload, error_msg, target_url, drift_type, observation=None):
+    return _get_agent(agent).heal_and_retry(
+        payload, error_msg, target_url, drift_type=drift_type, observation=observation
+    )
+
+
+def call_vendor(payload: dict, target_url: str = TARGET_URL, monitor: Tier1Monitor = None, agent=None):
+    """
+    Send a payload to the vendor.
+
+    - HTTP 400: delegate to the remediation agent (drift_type="syntactic") and
+      return its result, as before.
+    - HTTP 200: pass the body to the Tier-1 monitor. A candidate invokes the agent
+      tagged with its drift class; the consumer still gets the vendor's body back.
+    """
+    monitor = monitor or get_monitor()
+    try:
+        response = httpx.post(target_url, json=payload)
+        response.raise_for_status()
+    except httpx.HTTPStatusError as e:
+        if e.response.status_code != 400:
+            print(f"[Product Backend] Fatal error {e.response.status_code}")
+            raise
+        error_details = e.response.json().get('detail', e.response.text)
+        print("\n[Product Backend] CAUGHT 400 ERROR from Vendor!")
+        print(f"Error Message: {error_details}")
+        print("\n[Product Backend] Delegating payload and error to Aegis Remediation Agent...")
+        try:
+            healed = _heal(agent, payload, error_details, target_url, "syntactic")
+            print(f"[Product Backend] Order placed successfully after self-healing: {healed}")
+            return healed
+        except Exception as healing_err:
+            print(f"[Product Backend] Aegis Remediation failed: {healing_err}")
+            return {"status": "failed", "reason": str(healing_err)}
+
+    try:
+        body = response.json()
+    except ValueError:
+        return response.text
+    if not isinstance(body, dict):
+        return body
+
+    candidate = monitor.observe(body)
+    if candidate is not None:
+        print(f"[Product Backend] Tier-1 {candidate.drift_type} drift candidate at step {candidate.step}.")
+        try:
+            _heal(
+                agent, payload, describe_candidate(candidate), target_url,
+                candidate.drift_type,
+                observation={"response": body, "candidate": candidate},
+            )
+        except Exception as healing_err:
+            print(f"[Product Backend] Aegis Remediation failed: {healing_err}")
+    return body
+
+
 def checkout():
     """ Process checkout by sending an order to the backend. """
     print("\n[Product Backend] User clicked Checkout. Initiating payment...")
-    
+
     # legacy cart payload format
     old_cart_payload = {
         "user_id": 12345,
         "amount": 99.00
     }
-    
-    target_url = "http://127.0.0.1:8000/pay"
 
-    try:
-        response = httpx.post(target_url, json=old_cart_payload)
-        response.raise_for_status() 
-        
-        print("[Product Backend] Order placed successfully!")
-        return response.json()
-        
-    except httpx.HTTPStatusError as e:
-        # gracefully handle 400 errors
-        if e.response.status_code == 400:
-            error_details = e.response.json().get('detail', e.response.text)
-            print("\n[Product Backend] CAUGHT 400 ERROR from Vendor!")
-            print(f"Error Message: {error_details}")
-            
-            # hand off to remediation agent
-            print("\n[Product Backend] Delegating payload and error to Aegis Remediation Agent...")
-            try:
-                healed_response = aegis_agent.heal_and_retry(old_cart_payload, error_details, target_url)
-                print(f"[Product Backend] Order placed successfully after self-healing: {healed_response}")
-                return healed_response
-            except Exception as healing_err:
-                print(f"[Product Backend] Aegis Remediation failed: {healing_err}")
-                return {"status": "failed", "reason": str(healing_err)}
-        else:
-            # re-raise unhandled server errors
-            print(f"[Product Backend] Fatal error {e.response.status_code}")
-            raise
+    result = call_vendor(old_cart_payload)
+    print("[Product Backend] Checkout finished.")
+    return result
+
 
 if __name__ == "__main__":
 
