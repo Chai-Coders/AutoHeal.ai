@@ -30,3 +30,6 @@ Thumbs.db
 
 # Misc
 New Text Document.txt
+
+# Benchmark output (regenerate with: python -m benchmark.run)
+benchmark/results/
