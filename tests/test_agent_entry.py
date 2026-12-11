@@ -169,9 +169,57 @@ class DiagnoseNodeTests(AgentTestCase):
         self.assertFalse(out["llm_is_fallback"])
         self.assertGreaterEqual(out["t_llm"], 1.0)
 
-    def test_demo_fallback_is_flagged(self):
+    def with_env(self, **kw):
+        p = mock.patch.dict(os.environ, kw)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_bad_key_fails_loudly_when_the_flag_is_off(self):
+        self.with_env(AUTOHEAL_DEMO_FALLBACK="")
+        for error in ("401 UNAUTHENTICATED", "API key invalid: UNAUTHENTICATED"):
+            with self.assertRaises(RuntimeError) as ctx:
+                self.diagnose(FakeLLM(error=Exception(error)), drift_type="syntactic")
+            self.assertIn("AUTOHEAL_DEMO_FALLBACK=1", str(ctx.exception))
+
+    def test_only_the_literal_value_1_enables_the_fallback(self):
+        for value in ("0", "true", "yes", "on"):
+            self.with_env(AUTOHEAL_DEMO_FALLBACK=value)
+            with self.assertRaises(RuntimeError):
+                self.diagnose(FakeLLM(error=Exception("401")), drift_type="syntactic")
+
+    def test_bad_key_with_the_flag_on_uses_the_fallback_and_routes_to_confirm(self):
+        self.with_env(AUTOHEAL_DEMO_FALLBACK="1")
         out = self.diagnose(FakeLLM(error=Exception("401 UNAUTHENTICATED")), drift_type="syntactic")
         self.assertTrue(out["llm_is_fallback"])
+        self.assertIn("transform_payload", out["new_code"])
+        decision = aegis_agent.apply_gate(
+            None, "syntactic", {"budget_exceeded": False}, {"verification_status": "success", **out})
+        self.assertEqual(decision.route, "confirm")
+        self.assertIn("live model", decision.reason)
+
+    def test_fallback_flags_the_incident_in_the_audit_log(self):
+        self.with_env(AUTOHEAL_DEMO_FALLBACK="1")
+        iid = aegis_db.create_incident("u", PAYLOAD, "e")
+        self.diagnose(FakeLLM(error=Exception("401")), drift_type="syntactic", incident_id=iid)
+        self.assertEqual(aegis_db.get_incident_detail(iid)["incident"]["llm_is_fallback"], 1)
+        steps = aegis_db.get_incident_detail(iid)["steps"]
+        self.assertTrue(steps[-1]["reasoning"].startswith("[DEMO FALLBACK]"))
+
+    def test_live_call_leaves_the_incident_unflagged(self):
+        iid = aegis_db.create_incident("u", PAYLOAD, "e")
+        self.diagnose(FakeLLM(), drift_type="syntactic", incident_id=iid)
+        self.assertIsNone(aegis_db.get_incident_detail(iid)["incident"]["llm_is_fallback"])
+
+    def test_fallback_is_never_used_for_semantic_drift_even_with_the_flag_on(self):
+        self.with_env(AUTOHEAL_DEMO_FALLBACK="1")
+        with self.assertRaises(RuntimeError):
+            self.diagnose(FakeLLM(error=Exception("401 UNAUTHENTICATED")), drift_type="semantic")
+
+    def test_other_errors_are_not_treated_as_a_bad_key(self):
+        self.with_env(AUTOHEAL_DEMO_FALLBACK="1")
+        with self.assertRaises(Exception) as ctx:
+            self.diagnose(FakeLLM(error=ValueError("boom")), drift_type="syntactic")
+        self.assertNotIn("DEMO", str(ctx.exception))
 
     def test_fallback_flag_is_sticky(self):
         out = self.diagnose(FakeLLM(), drift_type="syntactic", llm_is_fallback=True)
@@ -198,6 +246,15 @@ class SandboxNodeTests(AgentTestCase):
             out = self.run_node(code)
             self.assertIsNone(out["healed_payload"])
             self.assertIn("Sandbox Code Execution Error", out["current_error"])
+
+
+class PolicyFlagTests(unittest.TestCase):
+    def test_policy_reports_the_fallback_flag(self):
+        import policy
+        with mock.patch.dict(os.environ, {"AUTOHEAL_DEMO_FALLBACK": "1"}):
+            self.assertTrue(policy.current_policy()["agent"]["demo_fallback_enabled"])
+        with mock.patch.dict(os.environ, {"AUTOHEAL_DEMO_FALLBACK": ""}):
+            self.assertFalse(policy.current_policy()["agent"]["demo_fallback_enabled"])
 
 
 class PromptTests(unittest.TestCase):
