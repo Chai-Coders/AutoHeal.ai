@@ -194,6 +194,34 @@ async def checkout_stream(scenario: str = "syntactic"):
     return StreamingResponse(event_generator(), media_type="text/event-stream")
 
 
+@app.get("/api/state")
+async def get_state():
+    """ Dashboard state: budget meter, pending-approval queue and rollback candidates. """
+    now = time.time()
+    rollback = []
+    for pr in aegis_db.get_rollback_candidates():
+        deadline = pr.get("rollback_deadline")
+        rollback.append({
+            "pr_number": pr["pr_number"], "pr_url": pr["pr_url"], "incident_id": pr["incident_id"],
+            "rollback_deadline": deadline,
+            "seconds_left": max(0.0, deadline - now) if deadline else 0.0,
+        })
+    return JSONResponse({
+        "now": now,
+        "budget": product_backend.get_monitor().snapshot(),
+        "pending": aegis_db.get_pending_approvals(),
+        "rollback": rollback,
+    })
+
+
+@app.post("/api/confirm-baseline")
+async def confirm_baseline():
+    """ Human action: accept the current vendor behaviour and clear the cumulative drift budget. """
+    monitor = product_backend.get_monitor()
+    monitor.confirm_baseline()
+    return JSONResponse(monitor.snapshot())
+
+
 @app.get("/api/policy")
 async def get_policy():
     """ The active autonomy policy (Tier-1 parameters, gate rules, GitOps settings). """

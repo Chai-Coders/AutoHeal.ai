@@ -264,6 +264,31 @@ def get_all_incidents(limit: int = 50) -> list[dict]:
     return [dict(r) for r in rows]
 
 
+def get_pending_approvals(limit: int = 20) -> list[dict]:
+    """ Healed incidents routed to confirm that no human has approved yet (no opened / auto-merged PR). """
+    conn = get_connection()
+    rows = conn.execute(
+        """SELECT i.* FROM incidents i
+           WHERE i.route = 'confirm' AND i.status = 'healed'
+             AND NOT EXISTS (SELECT 1 FROM pr_history p
+                             WHERE p.incident_id = i.id AND p.status IN ('opened', 'auto_merged'))
+           ORDER BY i.id DESC LIMIT ?""", (limit,)
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def get_rollback_candidates(limit: int = 10) -> list[dict]:
+    """ Auto-merged PRs (newest first) with their rollback deadline; the caller decides if it has passed. """
+    conn = get_connection()
+    rows = conn.execute(
+        "SELECT * FROM pr_history WHERE status = 'auto_merged' AND pr_number IS NOT NULL "
+        "ORDER BY id DESC LIMIT ?", (limit,)
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
 def get_incident_detail(incident_id: int) -> dict:
     """ Fetch detailed incident history. """
     conn = get_connection()

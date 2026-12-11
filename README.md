@@ -207,6 +207,30 @@ With the PR merged and the new code deployed, the consumer application successfu
 
 ---
 
+## Governance Panel
+
+The dashboard shows what the risk gate decided and why, next to the live telemetry.
+
+| Element | What it shows |
+|---------|---------------|
+| **Drift badge** | `syntactic` (field structure changed, vendor returned HTTP 400) or `semantic` (meaning of an unchanged field changed, vendor returned HTTP 200) |
+| **Gate decision** | Route (`auto merge` or `confirm`) and the reason. Semantic drift is always `confirm` |
+| **Cumulative drift budget** | Non-resetting meter against the confirmed baseline. When exceeded, every new candidate needs human review until a person clicks **Confirm baseline** |
+| **Pending approval** | Fixes held for a human, including every semantic fix |
+| **Rollback window** | Auto-merged PRs with a countdown. **Roll back** opens a revert PR and is refused once the window closes |
+
+Syntactic drift, auto-merge route:
+
+![Syntactic run](images/dashboard-syntactic.png)
+
+Semantic drift (vendor silently re-scales an amount 100x), held for approval with the budget exceeded:
+
+![Semantic run](images/dashboard-semantic.png)
+
+> The screenshots were taken against a local mock vendor with a stubbed model, and the PR #22 row in the rollback panel is a local sample row, not a real merge.
+
+---
+
 ## How It Works
 
 ### Step-by-step flow
