@@ -258,7 +258,7 @@ def get_all_incidents(limit: int = 50) -> list[dict]:
     """ Fetch recent incidents. """
     conn = get_connection()
     rows = conn.execute(
-        "SELECT * FROM incidents ORDER BY created_at DESC LIMIT ?", (limit,)
+        "SELECT * FROM incidents ORDER BY id DESC LIMIT ?", (limit,)
     ).fetchall()
     conn.close()
     return [dict(r) for r in rows]
@@ -273,11 +273,11 @@ def get_incident_detail(incident_id: int) -> dict:
         return None
 
     steps = conn.execute(
-        "SELECT * FROM agent_steps WHERE incident_id = ? ORDER BY created_at ASC", (incident_id,)
+        "SELECT * FROM agent_steps WHERE incident_id = ? ORDER BY id ASC", (incident_id,)
     ).fetchall()
 
     prs = conn.execute(
-        "SELECT * FROM pr_history WHERE incident_id = ? ORDER BY created_at ASC", (incident_id,)
+        "SELECT * FROM pr_history WHERE incident_id = ? ORDER BY id ASC", (incident_id,)
     ).fetchall()
 
     conn.close()
