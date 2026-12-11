@@ -48,7 +48,7 @@ class ServerPrTests(unittest.TestCase):
         result = gitops.PRResult(gitops.ROLLBACK_OPENED, 9, "https://gh/pr/9", "b")
         with mock.patch.object(gitops.GitOps, "rollback", return_value=result) as rb:
             resp = self.client.post("/api/rollback/7")
-        rb.assert_called_once_with(7)
+        rb.assert_called_once_with(7, tenant="default")
         self.assertEqual(resp.json()["pr_status"], "rollback_opened")
 
     def test_rollback_after_window_is_refused_with_409(self):

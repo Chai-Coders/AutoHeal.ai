@@ -362,11 +362,24 @@ python backend/latency_report.py --last 10
 | `GET` | `/api/checkout-stream?scenario=syntactic\|semantic` | SSE stream of a real remediation run (events include `gate` and `pending_approval`) |
 | `POST` | `/api/approve-pr` | Creates a GitHub branch and opens a PR with the generated patch |
 | `POST` | `/api/rollback/{pr}` | Opens a revert PR for an auto-merged PR; `409` once the rollback window has closed |
+| `GET` | `/api/events` | Live SSE feed of the caller's tenant events (other tenants' events are never delivered) |
 | `GET` | `/api/policy` | The active autonomy policy |
 | `GET` | `/api/state` | Budget meter, pending-approval queue and rollback candidates |
 | `POST` | `/api/confirm-baseline` | Human action: accept current vendor behaviour and clear the cumulative budget |
 | `GET` | `/api/incidents` | Lists recent incidents from the audit log |
 | `GET` | `/api/incidents/{id}` | Full detail for a single incident (steps + PR history) |
+
+---
+
+## Multi-Tenant Use
+
+When one deployment serves several consumer applications or vendor relationships, data is scoped per tenant so one tenant's schema diffs, incidents and budget are never shown to another's dashboard.
+
+- A request belongs to the tenant named in the `X-Tenant-ID` header, or the `?tenant=` query parameter (for `EventSource`, which cannot set headers). With neither, it is the `default` tenant, so a single-tenant setup needs no change. Ids are 1 to 64 letters, digits, `-` or `_`.
+- Scoped per tenant: incidents and their detail, the pending-approval queue, rollback candidates and `POST /api/rollback/{pr}`, the Tier-1 monitor and cumulative budget (including `Confirm baseline`), the "latest incident" used by `/api/approve-pr`, and the live event feed. Another tenant's incident or PR answers `404` / `409`, exactly as an unknown one would.
+- The dashboard and the demo payment page accept `?tenant=<id>` and use a tenant-specific broadcast channel, so two tenants' tabs in one browser do not hear each other.
+
+> **This is scoping, not authentication.** The tenant id is taken from the request. Put the server behind a gateway that authenticates callers and sets `X-Tenant-ID`, otherwise anyone can claim any tenant id. GitHub credentials (`GITHUB_TOKEN`, `GITHUB_REPO_NAME`) and the policy settings are still shared by all tenants.
 
 ---
 

@@ -2,14 +2,16 @@
 Dashboard server and SSE telemetry stream.
 """
 import os
+import re
 import json
 import asyncio
+import queue
 import sys
 import time
 import traceback
 import uuid
 import httpx
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse, HTMLResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -17,6 +19,7 @@ from dotenv import load_dotenv
 
 from aegis_agent import apply_gate, build_aegis_graph, record_latency
 import aegis_db
+import broker
 import gitops
 import policy
 import product_backend
@@ -41,12 +44,37 @@ def serve_dashboard():
 PACE = float(os.getenv("AUTOHEAL_STREAM_PACE", "1"))   # multiplier on the demo delays; 0 disables them
 
 
+TENANT_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def tenant_of(request: Request) -> str:
+    """
+    The tenant a request belongs to: X-Tenant-ID header, else ?tenant=, else "default".
+
+    This SCOPES data (incidents, budget, approvals, rollbacks, live events) per tenant. It is
+    not authentication: put the server behind a gateway that authenticates callers and sets
+    the header, otherwise anyone can claim any tenant id.
+    """
+    tenant = request.headers.get("x-tenant-id") or request.query_params.get("tenant") or aegis_db.DEFAULT_TENANT
+    if not TENANT_ID.match(tenant):
+        raise HTTPException(status_code=400, detail="invalid tenant id (use 1-64 letters, digits, - or _)")
+    return tenant
+
+
+def _payload(step: str, msg: str, **extra) -> dict:
+    return {"step": step, "msg": msg, **extra}
+
+
+def _sse(payload: dict) -> str:
+    return f"data: {json.dumps(payload, default=str)}\n\n"
+
+
 def _event(step: str, msg: str, **extra) -> str:
-    return f"data: {json.dumps({'step': step, 'msg': msg, **extra}, default=str)}\n\n"
+    return _sse(_payload(step, msg, **extra))
 
 
 @app.get("/api/checkout-stream")
-async def checkout_stream(scenario: str = "syntactic"):
+async def checkout_stream(request: Request, scenario: str = "syntactic"):
     """
     Stream a real remediation run to the frontend via SSE.
 
@@ -54,11 +82,19 @@ async def checkout_stream(scenario: str = "syntactic"):
     scenario=semantic:  send a valid payload; the Tier-1 monitor inspects the HTTP 200 body
                         and starts the agent only if it flags drift.
     Nothing is replayed live: a payment is never charged from this stream.
+    Every event is also published to the requesting tenant's live channel (/api/events).
     """
+    tenant = tenant_of(request)
+
+    def _event(step: str, msg: str, **extra) -> str:      # shadows the module helper: also publishes
+        payload = _payload(step, msg, **extra)
+        broker.broker.publish(tenant, payload)
+        return _sse(payload)
+
     async def event_generator():
         target_url = product_backend.TARGET_URL
         source_file = "backend/product_backend.py"
-        monitor = product_backend.get_monitor()
+        monitor = product_backend.get_monitor(tenant)
 
         yield _event("system", "[Product Backend] User clicked Checkout. Initiating payment to Vendor API...")
         await asyncio.sleep(1 * PACE)
@@ -108,7 +144,7 @@ async def checkout_stream(scenario: str = "syntactic"):
             return
 
         incident_id = aegis_db.create_incident(
-            target_url, payload, error_details, source_file, drift_type=drift_type)
+            target_url, payload, error_details, source_file, drift_type=drift_type, tenant=tenant)
         await asyncio.sleep(1.5 * PACE)
 
         yield _event("aegis_init", "[AutoHeal.ai] Delegating to LangGraph Agent...", drift_type=drift_type)
@@ -194,12 +230,39 @@ async def checkout_stream(scenario: str = "syntactic"):
     return StreamingResponse(event_generator(), media_type="text/event-stream")
 
 
+async def tenant_event_stream(tenant: str, heartbeat_s: float = 15.0, poll_s: float = 0.25):
+    """ SSE frames for one tenant's live events, with a comment heartbeat. Ends when the client disconnects. """
+    q = broker.broker.subscribe(tenant)
+    waited = 0.0
+    try:
+        yield ": connected\n\n"
+        while True:
+            try:
+                yield _sse(q.get_nowait())
+                waited = 0.0
+            except queue.Empty:
+                await asyncio.sleep(poll_s)
+                waited += poll_s
+                if waited >= heartbeat_s:
+                    waited = 0.0
+                    yield ": keep-alive\n\n"
+    finally:
+        broker.broker.unsubscribe(tenant, q)
+
+
+@app.get("/api/events")
+async def live_events(request: Request):
+    """ Live SSE feed of THIS tenant's remediation events. Other tenants' events are never delivered. """
+    return StreamingResponse(tenant_event_stream(tenant_of(request)), media_type="text/event-stream")
+
+
 @app.get("/api/state")
-async def get_state():
-    """ Dashboard state: budget meter, pending-approval queue and rollback candidates. """
+async def get_state(request: Request):
+    """ Dashboard state: budget meter, pending-approval queue and rollback candidates (this tenant's). """
+    tenant = tenant_of(request)
     now = time.time()
     rollback = []
-    for pr in aegis_db.get_rollback_candidates():
+    for pr in aegis_db.get_rollback_candidates(tenant=tenant):
         deadline = pr.get("rollback_deadline")
         rollback.append({
             "pr_number": pr["pr_number"], "pr_url": pr["pr_url"], "incident_id": pr["incident_id"],
@@ -208,16 +271,16 @@ async def get_state():
         })
     return JSONResponse({
         "now": now,
-        "budget": product_backend.get_monitor().snapshot(),
-        "pending": aegis_db.get_pending_approvals(),
+        "budget": product_backend.get_monitor(tenant).snapshot(),
+        "pending": aegis_db.get_pending_approvals(tenant=tenant),
         "rollback": rollback,
     })
 
 
 @app.post("/api/confirm-baseline")
-async def confirm_baseline():
-    """ Human action: accept the current vendor behaviour and clear the cumulative drift budget. """
-    monitor = product_backend.get_monitor()
+async def confirm_baseline(request: Request):
+    """ Human action: accept the current vendor behaviour and clear this tenant's cumulative drift budget. """
+    monitor = product_backend.get_monitor(tenant_of(request))
     monitor.confirm_baseline()
     return JSONResponse(monitor.snapshot())
 
@@ -235,10 +298,10 @@ class PRRequest(BaseModel):
 
 
 @app.post("/api/approve-pr")
-async def approve_and_create_pr(request: PRRequest):
+async def approve_and_create_pr(request: PRRequest, http: Request):
     """ Push the patch to a new branch and open a PR (a human clicked approve). """
-    # find latest incident
-    incidents = aegis_db.get_all_incidents(limit=1)
+    # the latest incident of THIS tenant
+    incidents = aegis_db.get_all_incidents(limit=1, tenant=tenant_of(http))
     incident = incidents[0] if incidents else {}
 
     try:
@@ -259,10 +322,10 @@ async def approve_and_create_pr(request: PRRequest):
 
 
 @app.post("/api/rollback/{pr_number}")
-async def rollback_pr(pr_number: int):
+async def rollback_pr(pr_number: int, request: Request):
     """ Open a revert PR for an auto-merged PR, only inside the rollback window. """
     try:
-        result = gitops.GitOps().rollback(pr_number)
+        result = gitops.GitOps().rollback(pr_number, tenant=tenant_of(request))
     except gitops.RollbackRefused as e:
         return JSONResponse({"status": "refused", "message": str(e)}, status_code=409)
     except gitops.GitOpsError as e:
@@ -273,16 +336,16 @@ async def rollback_pr(pr_number: int):
 
 
 @app.get("/api/incidents")
-async def list_incidents():
-    """ Fetch recent incidents. """
-    incidents = aegis_db.get_all_incidents(limit=50)
+async def list_incidents(request: Request):
+    """ Fetch this tenant's recent incidents. """
+    incidents = aegis_db.get_all_incidents(limit=50, tenant=tenant_of(request))
     return JSONResponse(incidents)
 
 
 @app.get("/api/incidents/{incident_id}")
-async def get_incident(incident_id: int):
-    """ Fetch detailed incident history. """
-    detail = aegis_db.get_incident_detail(incident_id)
+async def get_incident(incident_id: int, request: Request):
+    """ Fetch detailed incident history (404 for another tenant's incident). """
+    detail = aegis_db.get_incident_detail(incident_id, tenant=tenant_of(request))
     if not detail:
         return JSONResponse({"error": "Incident not found"}, status_code=404)
     return JSONResponse(detail)

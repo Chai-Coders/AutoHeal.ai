@@ -1,4 +1,6 @@
 import sys
+import threading
+
 import httpx
 
 from tier1_monitor import Candidate, Tier1Monitor
@@ -9,15 +11,23 @@ if hasattr(sys.stdout, 'reconfigure'):
 
 TARGET_URL = "http://127.0.0.1:8000/pay"
 
-_monitor = None
+DEFAULT_TENANT = "default"
+_monitor = None          # the default tenant's monitor
+_monitors: dict = {}     # other tenants
+_monitors_lock = threading.Lock()
 
 
-def get_monitor() -> Tier1Monitor:
-    """ Process-wide Tier-1 monitor, built from TIER1_* env vars on first use. """
+def get_monitor(tenant: str = DEFAULT_TENANT) -> Tier1Monitor:
+    """ The tenant's Tier-1 monitor, built from TIER1_* env vars on first use. Tenants never share state. """
     global _monitor
-    if _monitor is None:
-        _monitor = Tier1Monitor.from_env()
-    return _monitor
+    with _monitors_lock:
+        if tenant == DEFAULT_TENANT:
+            if _monitor is None:
+                _monitor = Tier1Monitor.from_env()
+            return _monitor
+        if tenant not in _monitors:
+            _monitors[tenant] = Tier1Monitor.from_env()
+        return _monitors[tenant]
 
 
 def _get_agent(agent):
@@ -63,7 +73,8 @@ def _heal(agent, payload, error_msg, target_url, drift_type, observation=None):
     )
 
 
-def call_vendor(payload: dict, target_url: str = TARGET_URL, monitor: Tier1Monitor = None, agent=None):
+def call_vendor(payload: dict, target_url: str = TARGET_URL, monitor: Tier1Monitor = None, agent=None,
+                tenant: str = DEFAULT_TENANT):
     """
     Send a payload to the vendor.
 
@@ -71,8 +82,11 @@ def call_vendor(payload: dict, target_url: str = TARGET_URL, monitor: Tier1Monit
       return its result, as before.
     - HTTP 200: pass the body to the Tier-1 monitor. A candidate invokes the agent
       tagged with its drift class; the consumer still gets the vendor's body back.
+
+    tenant selects the monitor and the audit-log namespace.
     """
-    monitor = monitor or get_monitor()
+    monitor = monitor or get_monitor(tenant)
+    tenant_info = {} if tenant == DEFAULT_TENANT else {"tenant": tenant}
     try:
         response = httpx.post(target_url, json=payload)
         response.raise_for_status()
@@ -87,7 +101,7 @@ def call_vendor(payload: dict, target_url: str = TARGET_URL, monitor: Tier1Monit
         try:
             healed = _heal(
                 agent, payload, error_details, target_url, "syntactic",
-                observation={"budget_exceeded": monitor.budget_exceeded},
+                observation={"budget_exceeded": monitor.budget_exceeded, **tenant_info},
             )
             print(f"[Product Backend] Order placed successfully after self-healing: {healed}")
             return healed
@@ -113,6 +127,7 @@ def call_vendor(payload: dict, target_url: str = TARGET_URL, monitor: Tier1Monit
                     "response": body,
                     "candidate": candidate,
                     "budget_exceeded": candidate.budget_exceeded,
+                    **tenant_info,
                 },
             )
         except Exception as healing_err:

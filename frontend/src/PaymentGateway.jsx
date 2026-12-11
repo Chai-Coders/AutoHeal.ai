@@ -14,9 +14,13 @@ export default function PaymentGateway({ product, onBack }) {
     setIsProcessing(true);
 
     // ?scenario=semantic runs the silent-drift scenario; the default is syntactic.
-    const scenario = new URLSearchParams(window.location.search).get('scenario') || 'syntactic';
-    const eventSource = new EventSource(`${API_BASE}/api/checkout-stream?scenario=${encodeURIComponent(scenario)}`);
-    const channel = new BroadcastChannel('autoheal_stream');
+    // ?tenant=<id> scopes the run, its events and the broadcast channel to one tenant.
+    const params = new URLSearchParams(window.location.search);
+    const scenario = params.get('scenario') || 'syntactic';
+    const tenant = params.get('tenant') || '';
+    const tenantQuery = tenant ? `&tenant=${encodeURIComponent(tenant)}` : '';
+    const eventSource = new EventSource(`${API_BASE}/api/checkout-stream?scenario=${encodeURIComponent(scenario)}${tenantQuery}`);
+    const channel = new BroadcastChannel(tenant ? `autoheal_stream:${tenant}` : 'autoheal_stream');
 
     // Broadcast that a simulation started so the dashboard can reset its state
     channel.postMessage({ type: 'simulation_start' });
