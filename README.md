@@ -1,6 +1,8 @@
 # AutoHeal.ai — Autonomous API Remediation Middleware
 
-AutoHeal.ai is a self-healing API integration middleware that autonomously detects, diagnoses, and fixes schema drift errors at runtime. When a third-party API changes its schema overnight, AutoHeal.ai intercepts the HTTP 400 error, uses a LangGraph agent powered by Google Gemini to generate a Python transformation patch, tests it in a sandboxed environment, verifies it via dry-run shadow execution, and opens a GitHub Pull Request — all with zero downtime.
+AutoHeal.ai is a self-healing API integration middleware that autonomously detects, diagnoses, and fixes schema drift at runtime. When a third-party API changes its schema overnight, AutoHeal.ai intercepts the HTTP 400 error, uses a LangGraph agent powered by Google Gemini to generate a Python transformation patch, tests it in a sandboxed environment, verifies it via dry-run shadow execution, and opens a GitHub Pull Request.
+
+It also catches **silent drift**: a vendor that changes what a field *means* (a currency, unit or scale) while still returning HTTP 200. A lightweight Tier-1 monitor watches every response (structural fingerprint, two-sided CUSUM, and a cumulative drift budget) and triggers the same agent. A risk-graded gate then decides what may skip the manual "Approve & Open PR" step: only shadow-verified, in-budget **syntactic** fixes from a live model call are eligible, and **semantic fixes are never applied automatically**.
 
 ---
 
@@ -8,44 +10,56 @@ AutoHeal.ai is a self-healing API integration middleware that autonomously detec
 
 ```mermaid
 flowchart TD
-    subgraph Consumer Application
-        A[User clicks Checkout] --> B[Send old payload to Vendor API]
+    subgraph Consumer["Consumer application - product_backend.py"]
+        A[Checkout request] --> B[call_vendor]
     end
 
-    subgraph Vendor API - mock_vendor.py
-        B -->|POST /pay| C{Schema Valid?}
-        C -->|Yes + X-Dry-Run| D[Return 200 - Dry Run Success]
-        C -->|Yes - No header| E[Process Payment - Return 200]
-        C -->|No| F[Return HTTP 400 - Schema Drift Error]
+    subgraph Vendor["Vendor API - mock_vendor.py"]
+        B -->|"POST /pay"| C{Response}
     end
 
-    subgraph AutoHeal.ai Agent - aegis_agent.py
-        F -->|Intercepted| G[Node 0: Fetch Vendor Docs - Mock Tool]
-        G --> H[Node 1: LLM Diagnose - Gemini 2.5 Flash]
-        H -->|Structured Output| I[Node 2: Sandbox Execution]
-        I -->|Success| J[Node 3: Shadow Verification - Dry Run]
+    C -->|"HTTP 400: syntactic"| G
+    C -->|"HTTP 200"| T1
+
+    subgraph Tier1["Tier-1 monitor - tier1_monitor.py"]
+        T1["Structural fingerprint + two-sided CUSUM + cumulative budget"]
+    end
+
+    T1 -->|"no drift"| OK[Return response to consumer]
+    T1 -->|"candidate tagged syntactic or semantic"| G
+
+    subgraph Agent["Remediation agent - aegis_agent.py"]
+        G["Node 0: Fetch vendor docs"] --> H["Node 1: LLM diagnose (Gemini 2.5 Flash)"]
+        H --> I["Node 2: Sandbox (sandbox.py)"]
+        I -->|Success| J["Node 3: Shadow verification (dry run)"]
         I -->|Failed| H
-        J -->|Vendor Accepts| K[Pipeline Healed]
-        J -->|Vendor Rejects| H
+        J -->|"Vendor rejects"| H
     end
 
-    subgraph Dashboard - dashboard.html
-        K --> L[Stream Split-Pane Diffs via SSE]
-        L --> M[User Reviews Schema + Code Diff]
-        M --> N[Click Approve and Open PR]
+    J -->|"Vendor accepts"| R{"Risk gate - risk_gate.py"}
+
+    R -->|"auto_merge: syntactic, verified, in budget, live model"| M["Auto-merge (opt-in) with rollback window"]
+    R -->|"confirm: semantic, over budget, fallback patch"| P[Pending human approval]
+
+    subgraph Dashboard["Dashboard - dashboard.html"]
+        P --> N["Review diffs, gate reason, budget, then Approve and Open PR"]
     end
 
-    subgraph GitOps - server.py
-        N --> O[Create Branch on GitHub]
-        O --> P[Push transform_payload code]
-        P --> Q[Open Pull Request]
+    subgraph GitOps["GitOps - gitops.py"]
+        N --> O[Branch, patch, pull request]
+        M --> Q[Squash merge, rollback deadline recorded]
+        Q -.->|"inside the window"| RB[Revert PR]
     end
 
-    subgraph SQLite Audit Log - aegis_db.py
-        F -.->|Log| R[(incidents table)]
-        H -.->|Log| S[(agent_steps table)]
-        Q -.->|Log| T[(pr_history table)]
+    subgraph Audit["SQLite audit log - aegis_db.py"]
+        S[("incidents: drift type, route, reason, latency")]
+        T[("pr_history")]
     end
+
+    G -.-> S
+    R -.-> S
+    O -.-> T
+    Q -.-> T
 ```
 
 ---
@@ -57,32 +71,34 @@ AutoHeal.ai/
 ├── README.md
 ├── requirements.txt         # Python dependencies
 ├── start.sh                 # Convenience script to start the stack
-├── .gitignore
+├── .github/workflows/ci.yml # Runs the unit tests on every push and pull request
 ├── backend/
-│   ├── aegis_agent.py       # LangGraph agent: 4-node state machine (fetch_docs → diagnose → sandbox → verify)
-│   ├── aegis_db.py          # SQLite audit log module (incidents, agent_steps, pr_history tables)
-│   ├── dashboard.html       # React control plane frontend (split-pane diff viewer, incident log)
+│   ├── aegis_agent.py       # LangGraph agent: 4-node state machine, drift tag, risk-gate routing, latency split
+│   ├── aegis_db.py          # SQLite audit log (incidents, agent_steps, pr_history, policy_log)
+│   ├── dashboard.html       # React control plane (diffs, gate decision, budget meter, approvals, rollback)
+│   ├── gitops.py            # Pull requests, opt-in auto-merge, bounded rollback
+│   ├── latency_report.py    # Prints T_total / T_LLM / T_middleware per incident
 │   ├── logic.md             # Agent behavior and workflow notes
-│   ├── mock_vendor.py       # Mock third-party API with strict schema validation + dry-run support
-│   ├── product_backend.py   # Consumer app simulator — catches 400 errors and delegates to the agent
-│   ├── server.py            # FastAPI dashboard server, SSE telemetry stream, GitOps PR endpoint
+│   ├── mock_vendor.py       # Mock vendor: strict schema, dry-run, and a silent semantic-drift mode for tests
+│   ├── policy.py            # The active autonomy policy as one auditable dictionary
+│   ├── product_backend.py   # Consumer app: sends payments, feeds every 200 to the Tier-1 monitor
+│   ├── risk_gate.py         # auto_merge vs confirm decision (semantic is never auto_merge)
+│   ├── sandbox.py           # Restricted execution of generated code
+│   ├── server.py            # FastAPI dashboard server, SSE stream, policy/state/rollback endpoints
 │   ├── test_llm.py          # Quick Gemini API connectivity check
-│   └── .env.example         # Template for environment secrets
-└── frontend/
-    ├── .gitignore           # Frontend-only ignore rules
-    ├── index.html           # Vite entry document for the React app
-    ├── package-lock.json    # Locked frontend dependency versions
-    ├── package.json         # Frontend scripts and dependencies
-    ├── vercel.json          # Vercel deployment configuration
-    ├── vite.config.js       # Vite build and dev-server config
-    ├── public/
-    │   └── dashboard.html   # Static dashboard shell used by the frontend
-    └── src/
-        ├── App.jsx          # Root React component
-        ├── index.css        # Global styles and layout tokens
-        ├── main.jsx         # React bootstrap entry point
-        ├── PaymentGateway.jsx # Payment workflow UI and API wiring
-        └── ProductSelection.jsx # Product selection UI
+│   ├── tier1_monitor.py     # Structural fingerprint, two-sided CUSUM and cumulative drift budget
+│   └── .env.example         # Template for environment settings
+├── benchmark/               # Seeded drift-detection benchmark (python -m benchmark.run)
+├── harness/                 # Live scenarios with repeated trials (python -m harness.run)
+├── tests/                   # Unit tests (no API key needed)
+├── images/                  # README screenshots
+└── frontend/                # Vite + React mock SaaS used for the demo
+    ├── index.html
+    ├── package.json
+    ├── vite.config.js
+    ├── vercel.json
+    ├── public/dashboard.html
+    └── src/                 # App.jsx, PaymentGateway.jsx, ProductSelection.jsx, main.jsx, index.css
 ```
 
 ---
@@ -93,13 +109,15 @@ AutoHeal.ai/
 
 - **Python 3.10+**
 - **Git**
-- A [Google AI Studio](https://aistudio.google.com/apikey) API key (Gemini)
-- A [GitHub Personal Access Token](https://github.com/settings/tokens) (for PR automation)
+- A [Google AI Studio](https://aistudio.google.com/apikey) API key (Gemini), for live runs
+- A [GitHub Personal Access Token](https://github.com/settings/tokens) (only for pull-request automation)
+
+The unit tests and the benchmark need **no** API key and no network access.
 
 ### 1. Clone and install
 
 ```bash
-git clone https://github.com/Sanjay-Sunil/AutoHeal.ai.git
+git clone https://github.com/Chai-Coders/AutoHeal.ai.git
 cd AutoHeal.ai
 ```
 
@@ -137,11 +155,24 @@ GITHUB_TOKEN="your-github-personal-access-token"
 GITHUB_REPO_NAME="your-username/your-target-repo"
 ```
 
-| Variable | Required | Purpose |
-|----------|----------|---------|
-| `GEMINI_API_KEY` | **Yes** | Powers the LLM diagnosis and code generation |
-| `GITHUB_TOKEN` | For PRs | Enables the "Approve & Open PR" GitOps feature |
-| `GITHUB_REPO_NAME` | For PRs | Target repository for automated pull requests |
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `GEMINI_API_KEY` | - (required for live runs) | Powers the LLM diagnosis and code generation |
+| `GITHUB_TOKEN` | - | Enables the "Approve & Open PR" GitOps feature |
+| `GITHUB_REPO_NAME` | - | Target repository for automated pull requests |
+| `AUTOHEAL_AUTO_MERGE` | off | Set to `1` to let the gate auto-merge eligible syntactic fixes. Any other value keeps it off. Never applies to semantic drift |
+| `AUTOHEAL_ROLLBACK_WINDOW_S` | `3600` | Seconds after an auto-merge during which a rollback PR can be opened |
+| `AUTOHEAL_DEMO_FALLBACK` | off | Set to `1` to use a canned patch when the Gemini key is rejected (401). Such a patch is flagged and never auto-merged, and is never used for semantic drift. Off means a bad key fails loudly |
+| `TIER1_FIELD` | `amount_charged` | Numeric response field the CUSUM watches (dotted path allowed) |
+| `TIER1_K` | `5` | CUSUM allowance |
+| `TIER1_H` | `50` | CUSUM decision threshold |
+| `TIER1_MU0` | `100` | Reference level for the CUSUM and the fixed baseline for the cumulative budget |
+| `TIER1_BUDGET` | `TIER1_H` | Cumulative drift budget |
+| `AUTOHEAL_DB_PATH` | `backend/aegis_audit.db` | Location of the SQLite audit log |
+| `AUTOHEAL_VENDOR_ADMIN` | off | Set to `1` to enable the mock vendor's `/admin/config` (test harness only) |
+| `AUTOHEAL_STREAM_PACE` | `1` | Multiplier on the demo delays in the dashboard stream (`0` removes them) |
+
+The active settings are served at `GET /api/policy` and a snapshot is stored with every gate decision.
 
 ### 3. Run the system
 
@@ -235,29 +266,86 @@ Semantic drift (vendor silently re-scales an amount 100x), held for approval wit
 
 ### Step-by-step flow
 
-1. **Click "Checkout & Pay"** — triggers a simulated API call with a deprecated payload (`{user_id, amount}`).
-2. **HTTP 400 intercepted** — the mock vendor rejects it because it now expects `{transaction: {total_amount, user_uuid}}`.
-3. **LangGraph agent activates** — a 4-node state machine runs autonomously:
+1. **Checkout** — the consumer sends a payment to the vendor through `call_vendor`.
+2. **Two ways in** — an **HTTP 400** goes straight to the agent as *syntactic* drift. An **HTTP 200** body is first inspected by the Tier-1 monitor, which compares its field names with the last response (structural fingerprint), runs a two-sided CUSUM on a numeric field, and accumulates a non-resetting budget against a confirmed baseline. A candidate is tagged *syntactic* or *semantic* and sent to the agent.
+3. **LangGraph agent** — a 4-node state machine runs autonomously (no node changes; the drift tag is carried through):
    - **Node 0 (Tool):** Fetches vendor OpenAPI documentation
-   - **Node 1 (LLM):** Gemini 2.5 Flash diagnoses the drift and generates a `transform_payload()` function with structured output (old/new schemas + old/new code)
-   - **Node 2 (Sandbox):** Executes the generated code in a restricted Python scope
+   - **Node 1 (LLM):** Gemini 2.5 Flash (temperature 0) diagnoses the drift and generates a `transform_payload()` function. Semantic drift uses a separate prompt that identifies the scale factor and keeps the structure
+   - **Node 2 (Sandbox):** Checks and executes the generated code in a restricted scope
    - **Node 3 (Verify):** Replays the healed payload to the vendor via dry-run (`X-Dry-Run: true` + `Idempotency-Key`)
-4. **Dashboard updates in real-time** via Server-Sent Events (SSE) — split-pane Schema Diff and Code Diff viewers.
-5. **Click "Approve & Open PR"** — creates a GitHub branch and opens a Pull Request with the fix.
+4. **Risk gate** — after verification the gate returns `auto_merge` only when the drift is syntactic, shadow verification passed, the cumulative budget is not exceeded, and the patch came from a live model call. Everything else is `confirm`, and a `confirm` fix is never replayed against the live vendor.
+5. **Dashboard** — updates in real time over Server-Sent Events: schema and code diffs, the drift badge, the gate route and reason, the budget meter, the approval queue and the rollback countdown.
+6. **Pull request** — **Approve & Open PR** creates a branch and opens a PR. With `AUTOHEAL_AUTO_MERGE=1`, eligible fixes are merged automatically and can be rolled back inside the rollback window.
 
 ### Key features
 
 | Feature | Description |
 |---------|-------------|
+| **Tier-1 monitor** | O(1) per response, no model call: field-set fingerprint plus two-sided CUSUM (`backend/tier1_monitor.py`) |
+| **Cumulative drift budget** | Non-resetting guard against slow incremental drift; only a human `Confirm baseline` clears it |
+| **Risk-graded gate** | `auto_merge` vs `confirm`, fails closed, semantic is never `auto_merge` (`backend/risk_gate.py`) |
+| **Bounded rollback** | Auto-merged PRs record a deadline; a revert PR can be opened only inside the window |
 | **Structured LLM Output** | Pydantic-enforced response: `reasoning`, `old_schema`, `new_schema`, `old_code`, `new_code` |
-| **Shadow Verification** | Dry-run replay with idempotency headers — zero side effects |
+| **Shadow Verification** | Dry-run replay with idempotency headers — zero side effects. It proves the payload shape is accepted, not that a value's meaning is right, which is why semantic fixes always need a human |
 | **Stack Trace Introspection** | Dynamically identifies the source file that initiated the API call via `traceback.extract_stack()` |
-| **SQLite Audit Log** | Every incident, agent step, and PR is logged to `aegis_audit.db` |
-| **Auto-Retry with Backoff** | Exponential backoff on Gemini 429 rate limits (up to 5 retries) |
+| **SQLite Audit Log** | Every incident, agent step and PR is logged, with drift type, gate route and reason, latency split and the policy in force |
+| **Latency split** | `T_total`, `T_LLM` and `T_middleware` per incident (`python backend/latency_report.py`) |
+| **Auto-Retry with Backoff** | Exponential backoff on Gemini 429 rate limits (up to 3 attempts) |
 | **Split-Pane Diff Dashboard** | Side-by-side schema and code comparison with syntax highlighting |
 | **Restricted Code Execution** | Generated code is checked (AST) and run with an import allowlist (`uuid`, `json`, `math`, `re`, `decimal`, `datetime`, `hashlib`), restricted builtins and module proxies (`backend/sandbox.py`) |
 
 > **Security note:** the code sandbox is **not** an OS-level sandbox. Generated code runs inside the host Python process, so it cannot be forcibly stopped (an infinite loop or huge allocation will hang the process) and a flaw in the checks would give it full access. Treat generated code as untrusted and keep a human in the loop: semantic fixes and anything that fails the risk gate are never merged automatically.
+
+---
+
+## Reproduce the Results
+
+Everything below runs from a fresh clone after `pip install -r requirements.txt`.
+
+### 1. Unit tests (no API key)
+
+```bash
+python -m unittest discover -s tests -t . -v
+```
+
+Covers the monitor, budget, gate, sandbox, GitOps (against a fake GitHub client), the dashboard endpoints and the harness plumbing. The same command runs in CI on every push and pull request.
+
+### 2. Detection benchmark (no API key, standard library only)
+
+```bash
+python -m benchmark.run                 # seed 42; writes benchmark/results/
+python -m benchmark.run --seed 7        # another seed
+python -m benchmark.tune                # shows how the CUSUM parameters were chosen
+```
+
+A seeded generator produces 3,000 events with 12 syntactic and 12 semantic drift events at random non-overlapping steps, plus a 20-step adversarial ramp. Four configurations are compared: **B1** (static structural check), **B2** (structural check plus a windowed z-score), **Base** (B1's detection surface with the full agent loop and manual approval) and **Full** (the real Tier-1 monitor and the real risk gate).
+
+| File | Content |
+|------|---------|
+| `table3.md` / `.csv` | Per-class precision, recall and F1 for each configuration |
+| `table4.md` / `.csv` | Mean detection delay, projected cost (op-units), agent invocations, mean F1, adversarial detection step, auto-merge eligibility |
+| `sensitivity.md` / `.csv` | B2 window size, a free parameter of that baseline |
+| `multiseed.md` / `.csv` | Mean, sd, min and max of the full system over seeds 1..N (`--seeds N`, default 20) |
+
+Results vary from seed to seed, especially semantic precision, so quote the `multiseed` table rather than a single run. The CUSUM parameters are tuned on separate seeds (`1000..1009`), never on the reporting seed.
+
+### 3. Live scenarios (repeated trials)
+
+```bash
+python -m harness.run --scenarios adversarial --trials 10   # no API key
+python -m harness.run --stub-llm --trials 3                 # plumbing check, no API key
+python -m harness.run --trials 10                           # all scenarios, needs GEMINI_API_KEY
+```
+
+Runs the syntactic scenario, the semantic scenario at 100x, 2x and 1.1x, and the adversarial incremental drift at +1.5, +3 and +6 per request, each N times against a local mock vendor. It writes one JSON file per trial plus `summary.md` to `harness/runs/<timestamp>/`: latency spread (`T_total`, `T_LLM`, `T_middleware`), success rate, gate route, and measured detection steps next to the closed form `S_n = delta * n(n+1)/2 - k*n`.
+
+The harness never touches GitHub and never merges anything. `--stub-llm` replaces the model with canned patches, so its timings are not a measurement.
+
+### 4. Latency per incident
+
+```bash
+python backend/latency_report.py --last 10
+```
 
 ---
 
@@ -266,8 +354,12 @@ Semantic drift (vendor silently re-scales an amount 100x), held for approval wit
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | `GET` | `/` | Serves the dashboard UI |
-| `GET` | `/api/checkout-stream` | SSE stream of the full remediation workflow |
+| `GET` | `/api/checkout-stream?scenario=syntactic\|semantic` | SSE stream of a real remediation run (events include `gate` and `pending_approval`) |
 | `POST` | `/api/approve-pr` | Creates a GitHub branch and opens a PR with the generated patch |
+| `POST` | `/api/rollback/{pr}` | Opens a revert PR for an auto-merged PR; `409` once the rollback window has closed |
+| `GET` | `/api/policy` | The active autonomy policy |
+| `GET` | `/api/state` | Budget meter, pending-approval queue and rollback candidates |
+| `POST` | `/api/confirm-baseline` | Human action: accept current vendor behaviour and clear the cumulative budget |
 | `GET` | `/api/incidents` | Lists recent incidents from the audit log |
 | `GET` | `/api/incidents/{id}` | Full detail for a single incident (steps + PR history) |
 
