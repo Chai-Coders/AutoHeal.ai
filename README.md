@@ -306,17 +306,42 @@ A payload with three numeric fields of different scales plus string, boolean and
 
 ### 7.3 Live-system validation
 
-`python -m harness.run` runs each scenario N times against a local mock vendor and writes raw JSON per trial plus a summary: latency spread (`T_total`, `T_LLM`, `T_middleware`), success rate, gate route, and measured detection steps against the closed form. It never touches GitHub and never merges anything.
+`python -m harness.run` runs each scenario N times against a local mock vendor and writes raw JSON per trial plus a summary: latency spread (`T_total`, `T_LLM`, `T_middleware`), success rate, gate route, and measured detection steps against the closed form. It never touches GitHub and never merges anything. `--pause` waits between model calls to stay under an API rate limit, so a retry delay cannot show up as engine time.
+
+**Slow incremental drift (no model call).**
 
 **Table 8. Adversarial incremental drift: measured step against the closed form (10 trials per rate).**
 
 | delta / request | N | Measured step | Closed-form step | All match | Local CUSUM first alarm | Overhead (ms/request) |
 |---|---|---|---|---|---|---|
-| 1.5 | 10 | 12 | 12 | yes | 12 | 0.0167 +/- 0.0008 (min 0.0158, max 0.0181) |
-| 3.0 | 10 | 7 | 8 | NO | 7 | 0.0177 +/- 0.0006 (min 0.0164, max 0.0183) |
-| 6.0 | 10 | 5 | 5 | yes | 5 | 0.0187 +/- 0.0007 (min 0.0179, max 0.0204) |
+| 1.5 | 10 | 12 | 12 | yes | 12 | 0.0571 +/- 0.0308 (min 0.0441, max 0.1492) |
+| 3.0 | 10 | 7 | 8 | NO | 7 | 0.0500 +/- 0.0031 (min 0.0458, max 0.0558) |
+| 6.0 | 10 | 5 | 5 | yes | 5 | 0.0533 +/- 0.0018 (min 0.0497, max 0.0566) |
 
-The `delta = 6` trajectory equals $3n^2-2n$ exactly for $n=1,\dots,20$ and trips at step 5. At `delta = 3` the monitor trips one step before the unclipped closed form, because the first term ($3-5=-2$) is clipped to zero; the difference is a modelling difference, not rounding. The monitor's own overhead is about 0.02 ms per response on the development machine. Details and the model-backed scenarios are in [`docs/live-results.md`](docs/live-results.md): those need a Gemini key and have only been run with a stub model, which checks the plumbing and is not a measurement.
+The `delta = 6` trajectory equals $3n^2-2n$ exactly for $n=1,\dots,20$ and trips at step 5. At `delta = 3` the monitor trips one step before the unclipped closed form, because the first term ($3-5=-2$) is clipped to zero; the difference is a modelling difference, not rounding. The monitor's own cost is far below a model call: under 0.1 ms per response (0.02 to 0.06 ms across runs, depending on machine load).
+
+**The real model, end to end (Gemini 2.5 Flash, temperature 0, 10 trials per scenario).**
+
+**Table 10. Model-backed scenarios: repair time and gate route.**
+
+| Scenario | N | Success | T_total (s) | T_LLM (s) | T_middleware (s) | Gate route |
+|---|---|---|---|---|---|---|
+| syntactic | 10 | 10/10 | 1.334 +/- 0.096 (min 1.180, max 1.494) | 1.198 +/- 0.090 (min 1.051, max 1.316) | 0.136 +/- 0.015 (min 0.127, max 0.178) | auto_merge x10 |
+| semantic x100 | 10 | 10/10 | 1.495 +/- 0.706 (min 1.144, max 3.604) | 1.194 +/- 0.258 (min 1.002, max 1.937) | 0.301 +/- 0.456 (min 0.126, max 1.667) | confirm x10 |
+| semantic x2 | 10 | 10/10 | 1.242 +/- 0.063 (min 1.124, max 1.326) | 1.102 +/- 0.060 (min 0.986, max 1.184) | 0.141 +/- 0.009 (min 0.132, max 0.164) | confirm x10 |
+| semantic x1.1 | 10 | 10/10 | n/a | n/a | n/a | none x10 |
+
+**Table 11. Semantic drift by magnitude.**
+
+| Scale | N | Detected | Expected | Success | Held for approval | T_total (s) |
+|---|---|---|---|---|---|---|
+| 100.0 | 10 | 10/10 | yes | 10/10 | 10/10 | 1.495 +/- 0.706 (min 1.144, max 3.604) |
+| 2.0 | 10 | 10/10 | yes | 10/10 | 10/10 | 1.242 +/- 0.063 (min 1.124, max 1.326) |
+| 1.1 | 10 | 0/10 | no | 10/10 | 0/10 | n/a |
+
+- Every syntactic repair (10 of 10) was verified by the dry run and routed to `auto_merge`. Every detected semantic case (20 of 20, at 100x and 2x) was verified and routed to `confirm`, held for approval and never replayed. A 1.1x shift is below the detection boundary and was correctly not flagged (10 of 10).
+- A repair takes 1.2 to 1.5 s on average; the model is about 90% of a syntactic repair and the engine about 0.14 s. One 100x trial took 3.6 s (model 1.9 s, engine 1.7 s) and pulls that mean up.
+- This validates the pipeline end to end against a mock vendor. It is a small sample (10 trials per scenario) and says nothing about a real vendor's behaviour.
 
 Full tables and provenance: [`docs/results.md`](docs/results.md) and [`docs/live-results.md`](docs/live-results.md).
 
@@ -400,7 +425,7 @@ Semantic drift (vendor silently re-scales an amount 100x), held for approval wit
 
 **External.**
 - The benchmark is one synthetic payload family with a single watched numeric field by default; real vendor payloads have many fields (Section 7.2 is a first step).
-- The live runs use one reference vendor. The model-backed live scenarios have not been run at scale.
+- The live runs use one reference vendor and 10 trials per scenario.
 - Python's `random` streams are only guaranteed stable for a given Python version, so a different version can give slightly different numbers.
 
 ### 9.2 Limitations
@@ -469,7 +494,8 @@ Everything below runs from a fresh clone after `pip install -r requirements.txt`
 | How the CUSUM parameters were chosen | `python -m benchmark.tune` | nothing |
 | Adversarial live scenarios | `python -m harness.run --scenarios adversarial --trials 10` | nothing |
 | Plumbing check of the model-backed scenarios | `python -m harness.run --stub-llm --trials 3` | nothing |
-| Model-backed live scenarios | `python -m harness.run --trials 10` | `GEMINI_API_KEY` |
+| Model-backed live scenarios | `python -m harness.run --trials 10 --pause 7` | `GEMINI_API_KEY` |
+| Regenerate the live results file | `python -m harness.report --results <run>/results.json` | a harness run |
 | False alarms on a stationary stream (Algorithm 1 bias) | `python -m benchmark.bias` | nothing |
 | Latency per incident | `python backend/latency_report.py --last 10` | an audit DB |
 

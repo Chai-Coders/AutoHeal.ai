@@ -29,9 +29,10 @@ class ReadmeNumbersTests(unittest.TestCase):
 
     def test_the_live_table_matches_the_generated_live_results(self):
         readme, live = read("README.md"), tables(read("docs", "live-results.md"))
-        self.assertEqual(sorted(live), [8])
-        for line in live[8].splitlines():
-            self.assertIn(line, readme, f"Table 8 row is stale in README.md: {line}")
+        self.assertEqual(sorted(live), [8, 10, 11])
+        for number, table in live.items():
+            for line in table.splitlines():
+                self.assertIn(line, readme, f"Table {number} row is stale in README.md: {line}")
 
     def test_the_results_file_records_how_to_regenerate_it(self):
         text = read("docs", "results.md")

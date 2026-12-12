@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from harness import run, scenarios, summary
+from harness import report, run, scenarios, summary
 from harness.vendor import VendorServer
 
 import aegis_db
@@ -124,6 +124,17 @@ class RunTests(HarnessTestCase):
         self.assertTrue(all(len(v) == 2 for v in results.values()))
         self.assertEqual([t["trial"] for t in results["syntactic"]], [1, 2])
 
+    def test_pause_applies_only_after_model_backed_trials(self):
+        waits = []
+        run.execute(["syntactic", "semantic"], 2, FakeAgent(route="confirm"), self.vendor, pause_s=7, sleep=waits.append)
+        # syntactic x2 and semantic x100 / x2 call the agent; x1.1 is below the detection boundary and does not
+        self.assertEqual(waits, [7] * 6)
+
+    def test_no_pause_by_default(self):
+        waits = []
+        run.execute(["syntactic"], 2, FakeAgent(), self.vendor, sleep=waits.append)
+        self.assertEqual(waits, [])
+
     def test_main_writes_raw_json_and_summary_without_an_api_key(self):
         with tempfile.TemporaryDirectory() as out, mock.patch.dict(os.environ, {"GEMINI_API_KEY": ""}):
             run.main(["--scenarios", "adversarial", "--trials", "2", "--out", out])
@@ -182,6 +193,58 @@ class SummaryTests(unittest.TestCase):
 
     def test_missing_values_render_as_na(self):
         self.assertEqual(summary._spread([None, None]), "n/a")
+
+
+class ReportTests(unittest.TestCase):
+    def trial(self, total, llm, route="confirm", **kw):
+        d = {"success": True, "t_total_s": total, "t_llm_s": llm, "t_middleware_s": total - llm, "route": route,
+             "detected": True, "expected_detected": True, "held_for_approval": route == "confirm", "scale": 100.0}
+        d.update(kw)
+        return d
+
+    def results(self):
+        return {
+            "syntactic": [self.trial(1.0 + i * 0.01, 0.9, "auto_merge") for i in range(10)],
+            "semantic x100": [self.trial(1.2, 1.0, scale=100.0) for _ in range(9)] + [self.trial(4.0, 1.0, scale=100.0)],
+            "semantic x1.1": [{"success": True, "detected": False, "expected_detected": False, "held_for_approval": False,
+                               "scale": 1.1, "t_total_s": None, "t_llm_s": None, "t_middleware_s": None, "route": None} for _ in range(10)],
+            "adversarial +6": [{"success": True, "delta": 6.0, "detected_step": 5, "local_cusum_step": 5, "closed_form_step": 5,
+                                "matches_closed_form": True, "overhead_ms_per_request": 0.02} for _ in range(10)],
+        }
+
+    def test_report_has_provenance_and_the_numbered_tables(self):
+        text = report.build_report(self.results(), 10, "python -m harness.run --trials 10 --pause 7")
+        for marker in ("Table 8.", "Table 10.", "Table 11.", "python -m harness.run --trials 10 --pause 7", "gemini-2.5-flash", "temperature 0", "10 trials per scenario"):
+            self.assertIn(marker, text)
+        self.assertNotIn("Stub model", text)
+
+    def test_commentary_numbers_are_computed_from_the_data(self):
+        text = report.build_report(self.results(), 10, "cmd")
+        self.assertIn("the slowest trial took 4.0 s (model 1.0 s, engine 3.0 s) against a median of 1.2 s", text)
+        self.assertIn("The model accounts for 86% of a syntactic repair", text)
+        self.assertNotIn("the engine, not the model", text)       # no causal claim beyond the numbers
+
+    def test_a_stub_run_is_labelled_and_has_no_model_tables(self):
+        text = report.build_report(self.results(), 3, "cmd", stub=True)
+        self.assertIn("not a measurement of the live model", text)
+        self.assertNotIn("Table 10.", text)
+
+    def test_adversarial_only_report(self):
+        only = {"adversarial +6": self.results()["adversarial +6"]}
+        text = report.build_report(only, 10, "cmd")
+        self.assertIn("Table 8.", text)
+        self.assertNotIn("Table 10.", text)
+        self.assertNotIn("gemini", text)
+
+    def test_main_writes_the_file(self):
+        import json as _json
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "results.json")
+            with open(src, "w") as f:
+                _json.dump(self.results(), f)
+            out = os.path.join(tmp, "docs", "live.md")
+            report.main(["--results", src, "--out", out])
+            self.assertIn("Table 10.", open(out, encoding="utf-8").read())
 
 
 def _has_llm_stack():

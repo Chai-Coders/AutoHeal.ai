@@ -31,8 +31,13 @@ def load_agent(stub_llm: bool):
     return aegis_agent
 
 
-def execute(scenarios, trials, agent, vendor, on_trial=None) -> dict:
-    """ Run every scenario `trials` times. Returns {label: [trial dicts]}. """
+def execute(scenarios, trials, agent, vendor, on_trial=None, pause_s: float = 0.0, sleep=time.sleep) -> dict:
+    """
+    Run every scenario `trials` times. Returns {label: [trial dicts]}.
+
+    pause_s waits after every trial that called the model, to stay under API rate limits (a 429 retry
+    would otherwise show up as middleware time and distort the latency split).
+    """
     results = {}
 
     def record(label, make):
@@ -43,6 +48,8 @@ def execute(scenarios, trials, agent, vendor, on_trial=None) -> dict:
             results[label].append(trial)
             if on_trial:
                 on_trial(label, trial)
+            if pause_s and trial.get("agent_invocations", 0) > 0:
+                sleep(pause_s)
 
     if "syntactic" in scenarios:
         record("syntactic", lambda: run_syntactic(vendor, agent))
@@ -76,6 +83,8 @@ def main(argv=None):
     parser.add_argument("--scenarios", default=",".join(ALL_SCENARIOS),
                         help="comma-separated: syntactic, semantic, adversarial")
     parser.add_argument("--stub-llm", action="store_true", help="use a stub instead of the live model (plumbing check)")
+    parser.add_argument("--pause", type=float, default=0.0,
+                        help="seconds to wait after each model-backed trial (use about 7 on a 10 requests/minute key)")
     parser.add_argument("--out", default=None, help="output directory (default harness/runs/<timestamp>)")
     args = parser.parse_args(argv)
 
@@ -98,7 +107,7 @@ def main(argv=None):
     agent = load_agent(args.stub_llm) if needs_llm else None
     with VendorServer() as vendor:
         results = execute(
-            scenarios, args.trials, agent, vendor,
+            scenarios, args.trials, agent, vendor, pause_s=args.pause,
             on_trial=lambda label, t: print(f"[{label}] trial {t['trial']}: success={t['success']}", file=sys.stderr),
         )
     summary = write_outputs(results, out_dir, args.trials, args.stub_llm)
